@@ -64,42 +64,33 @@ ASRtestII把X-ASR、VAD和说话人处理集成到一个Android应用中，适�
 
 ## 本地处理与模型
 
-以下是开启“细分连续说话人”时的本地文件转写流程。实线表示转写所用的音频或证据，虚线表示声纹库读取和自动学习。
+以下是使用默认Silero VAD并开启“细分连续说话人”时的本地文件转写流程。虚线表示读取任务初始声纹库快照，以及自动学习使用的原始证据。
 
 ```mermaid
 flowchart TD
-    Input("导入WAV/ZIP<br/>转换为16kHz单声道PCM")
-    Vad("VAD<br/>检测人声区间")
-    Activity("pyannote<br/>检测说话人活动与重叠")
-    Snapshot("任务开始时的声纹库快照")
-    Voice("声纹匹配与归组<br/>CAM++或ERes2NetV2")
-    Cut("确定转写区间<br/>相邻的同一人区间可合并")
-    ASR("X-ASR<br/>逐区间生成正文")
-    Labels("确定每行的说话人<br/>结合时间范围与声学证据")
-    Result("分人转写结果<br/>时间、人物与正文")
-    Learn("自动学习（开启时）<br/>质量检查、双模型核验与冲突检查")
-    Library("更新本地声纹库<br/>新模板从下一次任务生效")
+    Input["导入WAV / ZIP"] --> PCM["16kHz单声道PCM"]
 
-    Input --> Vad
-    Input --> Activity
-    Activity -->|单人原音窗| Voice
-    Snapshot -.-> Voice
-    Vad --> Cut
+    PCM --> VAD["Silero VAD 人声区间检测"]
+    PCM --> Activity["pyannote 说话人活动与重叠检测"]
+
+    Activity --> Quality["独占语音候选与质量检查"]
+    Quality --> Voice["CAM++或ERes2NetV2 声纹匹配与归组"]
+    Snapshot["任务初始声纹库快照"] -.-> Voice
+
+    VAD --> Cut["确定转写区间"]
     Activity --> Cut
-    Voice -->|同人依据| Cut
-    Cut --> ASR
-    ASR --> Labels
-    Voice -->|身份依据| Labels
-    Labels --> Result
-    Voice -.->|原始纯净候选| Learn
-    Labels -.->|复核前的归属证据| Learn
-    Learn -.-> Library
+    Voice -->|同人区间合并| Cut
 
-    classDef module fill:#e3f1fc,stroke:#97b7cf,color:#084c82
-    classDef library fill:#f2f7fb,stroke:#a5bdcf,color:#31546f
-    class Input,Vad,Activity,Voice,Cut,ASR,Labels,Result,Learn module
-    class Snapshot,Library library
-    linkStyle default stroke:#8798a7
+    Cut --> ASR["X-ASR1920ms逐区间转写"]
+    ASR --> Labels["确定每行人物归属"]
+    Voice --> Labels
+
+    Labels --> Review["显示层短答及人物归属复核"]
+    Review --> Result["分人转写结果"]
+
+    Voice -.->|原始纯净候选| Learn["自动学习与双模型核验"]
+    Labels -.->|复核前证据| Learn
+    Learn --> Library["更新本地声纹库"]
 ```
 
 署名可以是已知人物、任务内的匿名编号、未识别或多人重叠。结果页的短句复核继续使用同一录音的独立证据，只调整显示归属。点开“连续正文”时，应用从人声与原始活动的覆盖区间生成一份独立的正文，可复制或导出。
