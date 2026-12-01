@@ -4,7 +4,6 @@ import android.content.res.AssetManager
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
-import kotlin.math.sqrt
 
 /** Read-only diagnostic over frozen natural speech cores and original, independent supports. */
 internal object ShortReplyReferenceReplay {
@@ -26,7 +25,12 @@ internal object ShortReplyReferenceReplay {
         fun json() = JSONObject().put("start_sample", start).put("end_sample", end)
     }
 
-    private data class Reference(val person: String, val span: Span, val family: String, val familySpan: Span, val kind: String)
+    private data class Reference(val person: String, val span: Span, val family: String, val familySpan: Span, val kind: String) {
+        fun key() = ReferenceKey(person, span.start, span.end)
+    }
+    internal data class ReferenceKey(val person: String, val start: Int, val end: Int) {
+        fun json() = JSONObject().put("person", person).put("start_sample", start).put("end_sample", end)
+    }
     private data class Vote(val score: Double, val vector: FloatArray)
     private data class Score(val person: String, val strongest: Double, val independent: Double, val center: Double)
 
@@ -47,6 +51,35 @@ internal object ShortReplyReferenceReplay {
         Reference(row.getString("person"), range, row.getString("family"), familySpan, kind)
     }.distinct().sortedBy { it.span.start }
 
+    /** The task snapshot index attests the source; an exported score or display label cannot. */
+    internal fun provenanceFailure(row: JSONObject, length: Int, source: String, complete: Boolean): String? {
+        if (!complete || source.isBlank()) return "reference_diagnostics_incomplete"
+        if (row.optString("source") != source) return "different_or_missing_source"
+        val anchor = span(row, length) ?: return "invalid_anchor_range"
+        val family = span(row, length, "family_start_sample", "family_end_sample") ?: return "missing_original_family"
+        val window = span(row, length, "analysis_window_start", "analysis_window_end") ?: return "missing_analysis_window"
+        val track = row.optString("local_track")
+        if (!window.contains(family) || !family.contains(anchor) || !track.startsWith("${window.start}:") ||
+            row.optString("family") != "$track:${family.start}:${family.end}")
+            return "inconsistent_original_ranges"
+        val windowId = row.optString("window_id")
+        return when (row.optString("kind")) {
+            "long" -> if (anchor.length == 48000 && row.optString("evidence") == "original_consumed_long_probe" &&
+                windowId == "$source@${anchor.start}:${anchor.end}") null
+            else "not_original_consumed_long_probe"
+            "short" -> if (anchor.length in SHORT_ANCHOR_LENGTH until 48000 &&
+                row.optString("evidence") == "confirmed_group_original_short_member" && row.optString("original_member_key").isNotBlank() &&
+                windowId == "${family.start}:${family.end}") null
+            else "not_original_short_member"
+            else -> "unknown_reference_kind"
+        }
+    }
+
+    internal fun verifiedMembers(chosen: List<ReferenceKey>, bothModelsPassed: Boolean): Set<ReferenceKey> =
+        if (bothModelsPassed && chosen.distinct().size == 3) chosen.toSet() else emptySet()
+
+    private fun referenceKey(row: JSONObject) = ReferenceKey(row.optString("person"), row.optInt("start_sample", -1), row.optInt("end_sample", -1))
+
     private fun people(data: JSONObject, key: String, references: List<Reference>): Set<String> {
         val requested = data.optJSONArray(key)
         if (requested == null) return references.map { it.person }.toSortedSet()
@@ -65,13 +98,32 @@ internal object ShortReplyReferenceReplay {
     fun score(assets: AssetManager, samples: FloatArray, data: JSONObject, config: SpeakerDecisionConfig = SpeakerDecisionConfig()): JSONObject {
         val startTime = System.nanoTime()
         val oracle = references(data.optJSONArray("oracle_refs"), samples.size)
-        val actual = references(data.optJSONArray("actual_refs"), samples.size)
         val hasActual = data.has("actual_refs") && data.has("actual_people")
+        val actualRows = objects(data.optJSONArray("actual_refs"))
+        val source = data.optString("reference_source")
+        val complete = data.optBoolean("reference_diagnostics_complete", false)
+        val duplicateMembers = actualRows.filter { it.optString("kind") == "short" }
+            .groupBy { it.optString("original_member_key") }
+            .filterValues { rows -> rows.map(::referenceKey).distinct().size > 1 }.keys
+        val referenceRejections = JSONArray()
+        val checkedActual = JSONArray()
+        for (row in actualRows) {
+            val reason = provenanceFailure(row, samples.size, source, complete)
+                ?: "ambiguous_original_short_member".takeIf {
+                    row.optString("kind") == "short" && row.optString("original_member_key") in duplicateMembers
+                }
+            if (reason == null) checkedActual.put(row)
+            else referenceRejections.put(referenceKey(row).json().put("reason", reason))
+        }
+        val actual = references(checkedActual, samples.size)
+        val unfilteredPeople = actualRows.map { it.optString("person") }.filter { it.isNotBlank() }
         val conflictingReferences = actual.filter { ref -> actual.any { other ->
             ref.person != other.person && (ref.family == other.family || ref.span.overlaps(other.span))
         } }.toSet()
         val oraclePeople = people(data, "oracle_people", oracle)
-        val actualPeople = people(data, "actual_people", actual)
+        val actualPeople = (people(data, "actual_people", actual) + unfilteredPeople).toSortedSet()
+        val ownership = data.optJSONArray("ownership_excluded_refs")?.let { objects(it).map(::referenceKey).toSet() }
+        val purity = data.optJSONArray("purity_excluded_refs")?.let { objects(it).map(::referenceKey).toSet() }
         val truthMap = data.optJSONObject("stable_to_truth") ?: data.optJSONObject("actual_to_truth") ?: JSONObject()
         val splitTruth = truthMap.keys().asSequence().mapNotNull { truthMap.opt(it) as? String }
             .groupingBy { it }.eachCount().filterValues { it > 1 }.keys
@@ -175,33 +227,52 @@ internal object ShortReplyReferenceReplay {
         }
 
         try {
-            val shortGroupChecks = JSONObject()
-            val acceptedShort = mutableSetOf<String>()
-            for ((person, members) in actual.filter { it.kind == "short" }.groupBy { it.person }) {
-                val chosen = independent(members.filter { it.span.length >= SHORT_ANCHOR_LENGTH }, 3)
-                val scores = JSONObject()
-                var verified = chosen.size == 3
-                if (verified) for (model in models) {
-                    val vectors = chosen.map { extract(model, it.span.centerCrop(SHORT_ANCHOR_LENGTH)) }
-                    val pairs = JSONArray()
-                    for (i in vectors.indices) for (j in i + 1 until vectors.size) {
-                        val a = vectors[i]; val b = vectors[j]
-                        val score = if (a != null && b != null) RecurringSpeakerPolicy.cosine(a, b) else null
-                        pairs.put(JSONObject().put("left_family", chosen[i].family).put("right_family", chosen[j].family)
-                            .put("cosine", score ?: JSONObject.NULL))
-                        if (score == null || score < centerMinimum) verified = false
-                    }
-                    scores.put(model, pairs)
-                }
-                val hasCrossIdentityConflict = chosen.any { it in conflictingReferences }
-                if (verified && !hasCrossIdentityConflict) acceptedShort.add(person)
-                shortGroupChecks.put(person, JSONObject().put("original_independent_families", chosen.size)
-                    .put("verified_both_models", verified).put("cross_identity_reference_conflict", hasCrossIdentityConflict)
-                    .put("available_for_matching", person in acceptedShort).put("pair_scores", scores))
-            }
+            val evidenceArms = linkedMapOf("I1" to emptySet<ReferenceKey>())
+            if (ownership != null) evidenceArms["I2"] = ownership
+            if (purity != null) evidenceArms["I3"] = purity
+            if (ownership != null && purity != null) evidenceArms["I4"] = ownership + purity
+            val referencePools = linkedMapOf<String, Pair<List<Reference>, List<Reference>>>()
+            val integrityTraces = JSONObject()
+            var shortGroupChecks = JSONObject()
             val unconflictedActual = actual.filterNot { it in conflictingReferences }
-            val longOnly = unconflictedActual.filter { it.kind == "long" }
-            val mixed = unconflictedActual.filter { it.kind == "long" || it.person in acceptedShort }
+            for ((arm, exclusions) in evidenceArms) {
+                val available = unconflictedActual.filterNot { it.key() in exclusions }
+                val released = mutableSetOf<ReferenceKey>()
+                val armChecks = JSONObject()
+                for ((person, candidates) in actual.filter { it.kind == "short" }.groupBy { it.person }) {
+                    val members = candidates.filter { it in available }
+                    val chosen = independent(members, 3)
+                    val scores = JSONObject()
+                    var verified = chosen.size == 3
+                    if (verified) for (model in models) {
+                        val vectors = chosen.map { extract(model, it.span.centerCrop(SHORT_ANCHOR_LENGTH)) }
+                        val pairs = JSONArray()
+                        for (i in vectors.indices) for (j in i + 1 until vectors.size) {
+                            val a = vectors[i]; val b = vectors[j]
+                            val score = if (a != null && b != null) RecurringSpeakerPolicy.cosine(a, b) else null
+                            pairs.put(JSONObject().put("left_family", chosen[i].family).put("right_family", chosen[j].family)
+                                .put("cosine", score ?: JSONObject.NULL))
+                            if (score == null || score < centerMinimum) verified = false
+                        }
+                        scores.put(model, pairs)
+                    }
+                    val verifiedReferences = verifiedMembers(chosen.map { it.key() }, verified)
+                    released.addAll(verifiedReferences)
+                    armChecks.put(person, JSONObject().put("original_independent_families", chosen.size)
+                        .put("verified_both_models", verified).put("cross_identity_reference_conflict", candidates.any { it in conflictingReferences })
+                        .put("available_for_matching", verifiedReferences.isNotEmpty()).put("pair_scores", scores)
+                        .put("verified_reference_keys", JSONArray(verifiedReferences.map { it.json() })))
+                }
+                val longOnly = available.filter { it.kind == "long" }
+                val mixed = available.filter { it.kind == "long" || it.key() in released }
+                referencePools[arm] = longOnly to mixed
+                integrityTraces.put(arm, JSONObject().put("long_refs", longOnly.size).put("verified_short_refs", released.size)
+                    .put("requested_mask", JSONArray(exclusions.map { it.json() }))
+                    .put("masked_references", JSONArray(unconflictedActual.filter { it.key() in exclusions }.map { it.key().json() }))
+                    .put("available_people", JSONArray(mixed.map { it.person }.distinct()))
+                    .put("short_group_checks", armChecks))
+                if (arm == "I1") shortGroupChecks = armChecks
+            }
             val results = JSONArray()
             for (row in objects(data.optJSONArray("queries"))) {
                 val event = requireNotNull(span(row, samples.size)) { "Query outside original PCM" }
@@ -240,8 +311,17 @@ internal object ShortReplyReferenceReplay {
                 result.put("rejection_reason", rejection ?: JSONObject.NULL)
                 if (rejection == null && core != null) {
                     val arms = JSONObject().put("oracle", scoreArm(oracle, oraclePeople, core, event, family, truth, false, kind))
-                    if (hasActual) arms.put("actual_long_only", scoreArm(longOnly, actualPeople, core, event, family, truth, true, kind))
-                        .put("actual_mixed", scoreArm(mixed, actualPeople, core, event, family, truth, true, kind))
+                    if (hasActual) {
+                        val integrityArms = JSONObject()
+                        for ((arm, pools) in referencePools) {
+                            val scores = JSONObject().put("actual_long_only", scoreArm(pools.first, actualPeople, core, event, family, truth, true, kind))
+                                .put("actual_mixed", scoreArm(pools.second, actualPeople, core, event, family, truth, true, kind))
+                            integrityArms.put(arm, scores)
+                            if (arm == "I1") arms.put("actual_long_only", scores.getJSONObject("actual_long_only"))
+                                .put("actual_mixed", scores.getJSONObject("actual_mixed"))
+                        }
+                        result.put("integrity_arms", integrityArms)
+                    }
                     result.put("arms", arms)
                 }
                 results.put(result)
@@ -249,6 +329,8 @@ internal object ShortReplyReferenceReplay {
             return JSONObject().put("mode", "offline_read_only_duration_matched").put("actual_reference_arms_available", hasActual)
                 .put("sample_count", samples.size).put("existing_long_groups", JSONArray(actual.filter { it.kind == "long" }.map { it.person }.distinct()))
                 .put("short_groups", shortGroupChecks).put("expected_actual_people", JSONArray(actualPeople.toList()))
+                .put("reference_source", source).put("reference_diagnostics_complete", complete)
+                .put("reference_provenance_rejections", referenceRejections).put("integrity_trials", integrityTraces)
                 .put("cross_identity_conflicting_references", JSONArray(conflictingReferences.map {
                     it.span.json().put("person", it.person).put("family", it.family).put("reference_kind", it.kind)
                 }))
