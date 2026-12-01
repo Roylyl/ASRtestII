@@ -64,12 +64,45 @@ ASRtestII把X-ASR、VAD和说话人处理集成到一个Android应用中，适�
 
 ## 本地处理与模型
 
-本地识别使用以下流程，各模型承担不同的工作。
+以下是开启“细分连续说话人”时的本地文件转写流程。实线表示转写所用的音频或证据，虚线表示声纹库读取和自动学习。
 
-```text
-麦克风或WAV → 本地转换为16kHz单声道 → VAD与说话人活动切分
-           → 声纹匹配与归组 → X-ASR转写 → 按时间、人物显示结果
+```mermaid
+flowchart TD
+    Input("导入WAV/ZIP<br/>转换为16kHz单声道PCM")
+    Vad("VAD<br/>检测人声区间")
+    Activity("pyannote<br/>检测说话人活动与重叠")
+    Snapshot("任务开始时的声纹库快照")
+    Voice("声纹匹配与归组<br/>CAM++或ERes2NetV2")
+    Cut("确定转写区间<br/>相邻的同一人区间可合并")
+    ASR("X-ASR<br/>逐区间生成正文")
+    Labels("确定每行的说话人<br/>结合时间范围与声学证据")
+    Result("分人转写结果<br/>时间、人物与正文")
+    Learn("自动学习（开启时）<br/>质量检查、双模型核验与冲突检查")
+    Library("更新本地声纹库<br/>新模板从下一次任务生效")
+
+    Input --> Vad
+    Input --> Activity
+    Activity -->|单人原音窗| Voice
+    Snapshot -.-> Voice
+    Vad --> Cut
+    Activity --> Cut
+    Voice -->|同人依据| Cut
+    Cut --> ASR
+    ASR --> Labels
+    Voice -->|身份依据| Labels
+    Labels --> Result
+    Voice -.->|原始纯净候选| Learn
+    Labels -.->|复核前的归属证据| Learn
+    Learn -.-> Library
+
+    classDef module fill:#e3f1fc,stroke:#97b7cf,color:#084c82
+    classDef library fill:#f2f7fb,stroke:#a5bdcf,color:#31546f
+    class Input,Vad,Activity,Voice,Cut,ASR,Labels,Result,Learn module
+    class Snapshot,Library library
+    linkStyle default stroke:#8798a7
 ```
+
+署名可以是已知人物、任务内的匿名编号、未识别或多人重叠。结果页的短句复核继续使用同一录音的独立证据，只调整显示归属。点开“连续正文”时，应用从人声与原始活动的覆盖区间生成一份独立的正文，可复制或导出。
 
 |模块|内置模型|作用与设置|
 |---|---|---|
