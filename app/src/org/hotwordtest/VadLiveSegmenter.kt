@@ -1,9 +1,6 @@
 package org.hotwordtest
 
 import android.content.res.AssetManager
-import com.k2fsa.sherpa.onnx.SileroVadModelConfig
-import com.k2fsa.sherpa.onnx.Vad
-import com.k2fsa.sherpa.onnx.VadModelConfig
 
 /** Incremental VAD for 16 kHz mono PCM. Single-threaded; callbacks run on caller thread.
  * A segment is emitted after the VAD closes it, not at speech onset. Caller must keep
@@ -19,6 +16,8 @@ class VadLiveSegmenter(assets: AssetManager, vadKey:String=VadModelFactory.SILER
   const val PRE_ROLL = 2400
   const val POST_ROLL = 1600
   const val MAX_SPEECH_SECONDS = 20f
+  private const val MIN_SPEECH_SAMPLES = 3200
+  private const val MIN_SILENCE_SAMPLES = 9600
   // Bounds raw PCM history while retaining 20s maximum speech plus VAD end latency.
   const val HISTORY_SAMPLES = 32 * SAMPLE_RATE
  }
@@ -27,6 +26,7 @@ class VadLiveSegmenter(assets: AssetManager, vadKey:String=VadModelFactory.SILER
                     val samples:FloatArray, val overlapClipped:Boolean,
                     val contextStartSample:Long=startSample,
                     val contextAudio:FloatArray=samples)
+ internal data class PreviewPrefix(val start:Long,val end:Long)
  private val window=VadModelFactory.windowSize(vadKey)
  private val vad=VadModelFactory.create(assets,vadKey)
  private val history=FloatArray(HISTORY_SAMPLES)
@@ -88,5 +88,21 @@ class VadLiveSegmenter(assets: AssetManager, vadKey:String=VadModelFactory.SILER
   vad.flush();drain();finished=true
  }
  fun inputSamples():Long=total+buffered
+
+ /** Tentative source range for an in-speech preview. A committed segment remains authoritative. */
+ internal fun previewPrefix():PreviewPrefix? {
+  if(activeStart<0L||finished||closed)return null
+  // The bundled VAD measures the start before the trigger frame, including its speech threshold.
+  // Keep an entire end-silence window unconsumed because final VAD can trim that tail.
+  val start=maxOf(lastEnd,0L,activeStart-2L*window-MIN_SPEECH_SAMPLES-PRE_ROLL)
+  val end=total-MIN_SILENCE_SAMPLES-window
+  if(end<=start||start<total-HISTORY_SAMPLES)return null
+  return PreviewPrefix(start,end)
+ }
+
+ internal fun copyRetainedAudio(start:Long,out:FloatArray) {
+  require(start>=maxOf(0L,total-HISTORY_SAMPLES)&&start+out.size<=total)
+  for(i in out.indices)out[i]=history[((start+i)%HISTORY_SAMPLES).toInt()]
+ }
  override fun close(){if(!closed){closed=true;vad.release()}}
 }

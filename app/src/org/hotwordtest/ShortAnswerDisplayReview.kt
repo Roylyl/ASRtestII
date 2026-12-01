@@ -26,6 +26,8 @@ internal object ShortAnswerDisplayReview {
  private const val SUPPLEMENT_EXTRACTIONS=128
  private const val SUPPLEMENT_ACTIVITY_CONTEXTS=12
  private const val MAX_REUSED_REFERENCES=512
+ private const val MAX_WINDOW_SEAMS=4
+ private const val SEAM_ANCHOR_CONTEXT=RATE/2
  private const val MAX_CLIPPING_FRACTION=0.01
  private const val CLIPPED_SAMPLE_LEVEL=0.995f
  private const val SHORT_VERIFICATION_MINIMUM=0.60
@@ -39,6 +41,7 @@ internal object ShortAnswerDisplayReview {
  private data class Activity(val track:String,val range:Range)
  private data class Reference(val range:Range,val family:Activity)
  private data class Query(val index:Int,val range:Range,val references:Map<String,List<Reference>>)
+ private data class SeamQuery(val query:Query,val seam:Int,val left:Range,val right:Range)
  private data class SpeakerChange(val query:Query,val rowSpan:Range,val originalId:String,val alternateId:String,val anchor:Range)
  private data class Match(val id:String,val independent:Double,val center:Double,val competitor:Double)
  private data class Verification(val matches:Map<Int,Match>,val compactMatches:Map<Int,Match>)
@@ -68,9 +71,10 @@ internal object ShortAnswerDisplayReview {
  }
 
  private fun references(diagnostics:JSONObject,activities:List<Activity>,guards:List<Range>,
-                        count:Int):Map<String,List<Reference>> {
+                        count:Int,source:String?=null,distinctFamilies:Boolean=true):Map<String,List<Reference>> {
   val resolved=mutableMapOf<String,String>()
   for(row in objects(diagnostics.optJSONArray("stable_windows"))){
+   if(source!=null&&row.optString("source")!=source)continue
    val id=(row.opt("stable_speaker_id") as? String)?.takeIf{it.startsWith("anonymous:")}?:continue
    val pending=row.optJSONObject("grouping")?.optString("pending_key").orEmpty()
    if(pending.isNotEmpty())resolved[pending]=id
@@ -78,6 +82,7 @@ internal object ShortAnswerDisplayReview {
   val groups=linkedMapOf<String,MutableList<Reference>>()
   for(row in objects(diagnostics.optJSONArray("observe_probes"))){
    if(row.optString("kind")!="identity_probe_3s"||!row.optBoolean("independent_support"))continue
+   if(source!=null&&row.optString("source")!=source)continue
    val group=row.optJSONObject("grouping")?:continue
    if(!group.optBoolean("support_consumed"))continue
    val id=(group.opt("speaker_id") as? String)?.let{"anonymous:"+it}
@@ -86,7 +91,8 @@ internal object ShortAnswerDisplayReview {
    if(interval.size!=3*RATE||guards.any{it.overlaps(interval)})continue
    val family=activities.firstOrNull{it.track==row.optString("local_track")&&it.range.contains(interval)}?:continue
    val candidates=groups.getOrPut(id){mutableListOf()}
-   if(candidates.none{it.family.range.overlaps(family.range)||it.range.overlaps(interval)})candidates.add(Reference(interval,family))
+   if(candidates.none{(distinctFamilies&&it.family.range.overlaps(family.range))||it.range.overlaps(interval)})
+    candidates.add(Reference(interval,family))
   }
   return groups
  }
@@ -115,6 +121,122 @@ internal object ShortAnswerDisplayReview {
   val supplemented=supplementUndeterminedTurns(assets,decisionConfig,samples,activity,resolved,referenceCache,cancelled)
   return if(referenceCache==null)supplemented else FileAnonymousCoverageReview.apply(
    activity.optString("source"),SpeakerModels.CAM,decisionConfig,activity,supplemented,referenceCache,cancelled)
+ }
+
+ /** Revisit artificial activity-window boundaries using two independent original anchors.
+  * Shifted views supply continuity evidence only. They never contribute a voice support. */
+ fun reviewWindowSeams(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,activity:JSONObject,
+                       rows:JSONArray,referenceCache:ReferenceCache?=null,cancelled:()->Boolean):JSONArray {
+  fun active(){if(cancelled()||Thread.currentThread().isInterrupted)throw InterruptedException("已停止")}
+  active()
+  if(samples.size<ACTIVITY_VIEW+RATE)return rows
+  val source=activity.optString("source").takeIf{it.isNotBlank()}?:return rows
+  val diagnostics=activity.optJSONObject("refinement_diagnostics")?:return rows
+  val native=objects(activity.optJSONArray("activities"))
+  val starts=native.map{it.optInt("analysis_window_start",-1)}.toSet()
+  val seams=native.map{it.optInt("analysis_window_end",-1)}.filter{it in 1 until samples.size&&it in starts}.toSet()
+  if(seams.isEmpty())return rows
+  val tracks=native.mapNotNull{item->range(item,samples.size)?.let{Activity(item.optString("local_track"),it)}}.distinct()
+  val overlap=objects(activity.optJSONArray("predicted_overlap")).mapNotNull{range(it,samples.size)}
+  val guards=objects(activity.optJSONArray("protected_intervals")).mapNotNull{range(it,samples.size)}
+  val groups=references(diagnostics,tracks,guards+overlap,samples.size,source,distinctFamilies=false)
+  if(groups.size !in 2..MAX_GROUPS)return rows
+  val queries=linkedMapOf<SeamQuery,String>()
+  val attemptedSeams=mutableSetOf<Int>()
+  val confirmed=objects(rows).mapNotNull{row->directAnonymousId(row)?.let{id->range(row,samples.size)?.let{it to id}}}
+  for((index,row) in objects(rows).withIndex()){
+   active()
+   if(queries.size==MAX_WINDOW_SEAMS)break
+   if(!row.isNull("stable_speaker_id")||row.optString("speaker_display")!="说话人未识别"||row.optString("text").isBlank())continue
+   if(row.optString("association_status")=="conflicting_speaker_evidence"||
+    row.optJSONObject("speaker_identity_provenance")?.optString("method")=="conflicting_voice_evidence")continue
+   val span=range(row,samples.size)?.takeIf{it.size in MIN_SHORT until MAX_SHORT}?:continue
+   val seam=seams.singleOrNull{span.overlaps(Range(it-ACTIVITY_EDGE_GUARD,it+ACTIVITY_EDGE_GUARD))}?:continue
+   val edge=Range(seam-ACTIVITY_EDGE_GUARD,seam+ACTIVITY_EDGE_GUARD)
+   if(seam in attemptedSeams||guards.none{it.overlaps(span)&&edge.contains(it)})continue
+   val bracket=groups.mapNotNull{(id,refs)->
+    val before=refs.filter{it.range.end<=minOf(seam,span.start)&&it.family.range.end<=seam&&span.start-it.range.end<=2*RATE}
+     .maxByOrNull{it.range.end}?:return@mapNotNull null
+    val after=refs.filter{it.range.start>=maxOf(seam,span.end)&&it.family.range.start>=seam&&it.range.start-span.end<=2*RATE}
+     .minByOrNull{it.range.start}?:return@mapNotNull null
+    id to listOf(before,after)
+   }.singleOrNull()?:continue
+   val (id,anchors)=bracket
+   val left=Range(anchors[0].range.end-SEAM_ANCHOR_CONTEXT,anchors[0].range.end)
+   val right=Range(anchors[1].range.start,anchors[1].range.start+SEAM_ANCHOR_CONTEXT)
+   val context=Range(left.start,right.end)
+   if(overlap.any{it.overlaps(context)}||guards.any{it.overlaps(context)&&!edge.contains(it)}||
+    confirmed.any{(interval,person)->person!=id&&interval.overlaps(context)}||!hasUsableQueryAudio(samples,span))continue
+   val choices=groups.mapValues{(other,refs)->
+    if(other==id)anchors else refs.asSequence().filter{!it.range.overlaps(context)}
+     .distinctBy{it.family.track}.take(2).toList()
+   }
+   if(choices.values.any{it.size<2})continue
+   attemptedSeams.add(seam)
+   queries[SeamQuery(Query(index,span,choices),seam,left,right)]=id
+  }
+  if(queries.isEmpty())return rows
+  val geometric=try{
+   DiarizationTest.ActivitySession(assets).use{session->queries.keys.filter{checkWindowSeam(session,samples,it,::active)}}
+  }catch(e:InterruptedException){throw e}
+  catch(e:Exception){active();return rows}
+  if(geometric.isEmpty())return rows
+  val matches=geometric.associate{it.query to queries.getValue(it)}
+  val cam:Map<Int,Match>
+  val eres:Map<Int,Match>
+  val budget=MAX_WINDOW_SEAMS*(1+2*MAX_GROUPS)
+  try{
+   cam=verify(assets,SpeakerModels.CAM,config,samples,emptyList(),matches,referenceCache,::active,
+    maxRows=MAX_WINDOW_SEAMS,maxExtractions=budget).compactMatches
+   if(cam.isEmpty())return rows
+   eres=verify(assets,SpeakerModels.ERES,config,samples,emptyList(),matches.filterKeys{it.index in cam},referenceCache,::active,
+    maxRows=MAX_WINDOW_SEAMS,maxExtractions=budget).compactMatches
+  }catch(e:InterruptedException){throw e}
+  catch(e:Exception){active();return rows}
+  if(eres.isEmpty())return rows
+  return JSONArray(rows.toString()).apply{
+   for(candidate in geometric){
+    val first=cam[candidate.query.index]?:continue
+    val second=eres[candidate.query.index]?:continue
+    val id=queries.getValue(candidate)
+    if(first.id!=id||second.id!=id)continue
+    getJSONObject(candidate.query.index).put("stable_speaker_id",id)
+     .put("speaker_display",SpeakerTranscript.groupName(id.substringAfter(':')))
+     .put("speaker_identity_provenance",JSONObject().put("method","same_speaker_across_activity_windows")
+      .put("recognition_only",true).put("learning_allowed",false)
+      .put("activity_seam_sample",candidate.seam).put("consistent_shifted_views",2)
+      .put("cam_independent_similarity",first.independent).put("eres_independent_similarity",second.independent))
+   }
+  }
+ }
+
+ private fun checkWindowSeam(session:DiarizationTest.ActivitySession,samples:FloatArray,candidate:SeamQuery,active:()->Unit):Boolean {
+  val origins=listOf(candidate.seam-5*RATE,candidate.seam-4*RATE)
+   .map{it.coerceIn(0,samples.size-ACTIVITY_VIEW)}.distinct()
+  if(origins.size!=2)return false
+  val context=Range(candidate.left.start,candidate.right.end)
+  return origins.all{origin->
+     active()
+     if(!Range(origin+ACTIVITY_EDGE_GUARD,origin+ACTIVITY_VIEW-ACTIVITY_EDGE_GUARD).contains(context))return@all false
+     val result=session.process(samples.copyOfRange(origin,origin+ACTIVITY_VIEW)).getJSONObject("unsmoothed")
+     val local=objects(result.getJSONArray("segments")).mapNotNull{segment->
+      val a=maxOf(context.start,origin+ceil(segment.getDouble("start_seconds")*RATE).toInt())
+      val b=minOf(context.end,origin+floor(segment.getDouble("end_seconds")*RATE).toInt())
+      if(b>a)Activity(segment.getInt("speaker_id").toString(),Range(a,b)) else null
+     }.sortedBy{it.range.start}
+     if(local.map{it.track}.distinct().size!=1)return@all false
+     fun coverage(target:Range):Double {
+      var cursor=target.start
+      var covered=0
+      for(part in local){
+       val start=maxOf(cursor,part.range.start)
+       val end=minOf(target.end,part.range.end)
+       if(end>start){covered+=end-start;cursor=end}
+      }
+      return covered.toDouble()/target.size
+     }
+     coverage(candidate.query.range)>=0.65&&coverage(candidate.left)>=0.75&&coverage(candidate.right)>=0.75
+  }
  }
 
  /** Independently recheck short, exclusive speech that remains unassigned after the ordinary pass. */

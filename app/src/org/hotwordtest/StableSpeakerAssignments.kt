@@ -26,6 +26,7 @@ class StableSpeakerAssignments(
  private val observedCandidates=mutableSetOf<String>()
  private val refinementMetrics=mutableMapOf<String,JSONObject>()
  private val refinementDiagnostics=mutableMapOf<String,JSONArray>()
+ private var displayWindows:Pair<String,List<Window>>?=null
  private val diagnosticsDropped=mutableMapOf<String,Int>()
  private var unresolvedLearningSource:String?=null
  private var unresolvedLearning:List<SpeechEvidence.PureCandidate> = emptyList()
@@ -45,7 +46,7 @@ class StableSpeakerAssignments(
   check(!closed){"说话人任务已经关闭"}
   require(samples.isNotEmpty()&&source.isNotBlank()&&startSample>=0)
   require(evidence==null || (evidence.source==source&&evidence.startSample==startSample&&evidence.sampleCount==samples.size))
-  val startedNanos=System.nanoTime();var probeCalls=0;var boundaryProbeCalls=0;var tailProbeCalls=0
+  val startedNanos=System.nanoTime();var probeCalls=0;var boundaryProbeCalls=0;var tailProbeCalls=0;var embeddingReuses=0
   val debug=JSONArray();var dropped=0
   fun trace(row:JSONObject){if(debug.length()<2048)debug.put(row) else dropped++}
   val saved=tracker.snapshot()
@@ -62,6 +63,19 @@ class StableSpeakerAssignments(
     val end=if(evidence!=null)samples.size else minOf(samples.size,offset+30*16000)
     val wave=if(evidence!=null)samples else samples.copyOfRange(offset,end)
     val proof=evidence?:analyzer.analyze(wave,source,startSample+offset)
+    // A crop can serve multiple acoustic decisions; only reuse its feature, not the decision.
+    // A supplied analyzer snapshot can be older than the caller's array. Keep their caches separate.
+    val waveformEmbeddings=LinkedHashMap<Pair<Long,Long>,FloatArray>()
+    val analyzedEmbeddings=if(evidence==null)waveformEmbeddings else LinkedHashMap<Pair<Long,Long>,FloatArray>()
+    fun embedding(start:Long,end:Long,fromAnalyzer:Boolean,read:()->FloatArray):FloatArray? {
+     val cache=if(fromAnalyzer)analyzedEmbeddings else waveformEmbeddings
+     val key=start to end
+     cache[key]?.let{embeddingReuses++;return it}
+     val vector=tracker.embedding(read())?:return null
+     if(cache.size>=64)cache.remove(cache.keys.first())
+     cache[key]=vector
+     return vector
+    }
     val rawKey=source+"@"+proof.startSample+":"+proof.endSample
     val document=proof.toJson()
     observedRaw[rawKey]=Raw(source,JSONObject().put("activities",document.getJSONArray("activities"))
@@ -91,7 +105,8 @@ class StableSpeakerAssignments(
      val probes=mutableListOf<Probe>();val failedProbeRanges=mutableListOf<Pair<Int,Int>>();var at=0
      while(at+48000<=audio.size){
       probeCalls++
-      val vector=tracker.embedding(audio.copyOfRange(at,at+48000));if(vector!=null){
+      val vector=embedding(candidate.startSample+at,candidate.startSample+at+48000,true){audio.copyOfRange(at,at+48000)}
+      if(vector!=null){
        val identity=matcher.identifyEmbedding(vector,48000,true)
        val pureWindow=candidate.clip(candidate.startSample+at,candidate.startSample+at+48000)!!
        val independent=at%48000==0
@@ -125,7 +140,7 @@ class StableSpeakerAssignments(
      if(probes.last().end<audio.size){
       val tailStart=audio.size-24000
       tailProbeCalls++
-      val vector=tracker.embedding(audio.copyOfRange(tailStart,audio.size))
+      val vector=embedding(candidate.startSample+tailStart,candidate.endSample,true){audio.copyOfRange(tailStart,audio.size)}
       if(vector==null)failedProbeRanges.add(tailStart to audio.size)
       val identity=vector?.let{matcher.identifyEmbedding(it,24000,true)}
       if(identity!=null&&identity.optString("status")=="wearer_candidate"&&identity.optDouble("similarity",-1.0)>=0.65&&
@@ -164,7 +179,7 @@ class StableSpeakerAssignments(
        if(hi-lo>1600){
         val mid=(lo+hi)/2;val begin=(mid-12000).coerceIn(0,(audio.size-24000).coerceAtLeast(0))
         boundaryProbeCalls++
-        val vector=tracker.embedding(audio.copyOfRange(begin,begin+24000))
+        val vector=embedding(candidate.startSample+begin,candidate.startSample+begin+24000,true){audio.copyOfRange(begin,begin+24000)}
         val id=vector?.let{matcher.identifyEmbedding(it,24000,true)}
         val profile=if(id!=null&&id.optString("status")=="wearer_candidate"&&id.optDouble("similarity",-1.0)>=0.65&&
          (id.isNull("candidate_margin")||id.optDouble("candidate_margin",-1.0)>=0.10))id.optString("profile_id") else null
@@ -265,7 +280,7 @@ class StableSpeakerAssignments(
        val audio=wave.copyOfRange(a,b)
        if(audio.count{kotlin.math.abs(it)>=0.995f}.toDouble()/audio.size>0.01)continue
        shortProbeCount++
-       val vector=tracker.embedding(audio)?:continue
+       val vector=embedding(left,right,false){audio}?:continue
        val identity=matcher.identifyEmbedding(vector,audio.size,true)
        if(identity.optString("status")=="wearer_candidate")continue
        val provenance=speech.evidenceJson().put("kind","recognition_only_short_recurrence")
@@ -294,8 +309,8 @@ class StableSpeakerAssignments(
        if(end-begin<24000L)continue
        val a=(begin-proof.startSample).toInt();val b=(end-proof.startSample).toInt()
        check(a>=0&&b<=wave.size&&b>a){"短语音范围超出原始活动音频"}
-       val audio=wave.copyOfRange(a,b);val vector=tracker.embedding(audio)?:continue
-       val identity=matcher.identifyEmbedding(vector,audio.size,true)
+       val vector=embedding(begin,end,false){wave.copyOfRange(a,b)}?:continue
+       val identity=matcher.identifyEmbedding(vector,b-a,true)
        if(identity.optString("status")!="wearer_candidate" || identity.optDouble("similarity",-1.0)<0.65 ||
         (!identity.isNull("candidate_margin")&&identity.getDouble("candidate_margin")<0.10))continue
        // Another observation cannot be overwritten, even if it was not yet identified.
@@ -325,11 +340,14 @@ class StableSpeakerAssignments(
    val outdated=shortPlan.entries.filter{it.value.pcm!=null}.dropLast(32)
    for(entry in outdated)entry.setValue(entry.value.copy(pcm=null))
    windows.putAll(staged);shortWindows.putAll(shortPlan);raw.putAll(observedRaw);observedCandidates.addAll(completedCandidates)
+   // Evidence from another source can resolve a pending task speaker as well.
+   displayWindows=null
    val accumulated=refinementDiagnostics.getOrPut(source){JSONArray()}
    for(i in 0 until debug.length()){if(accumulated.length()<2048)accumulated.put(debug.getJSONObject(i)) else dropped++}
    diagnosticsDropped[source]=(diagnosticsDropped[source]?:0)+dropped
    refinementMetrics[source]=JSONObject().put("speaker_probe_calls",probeCalls).put("boundary_probe_calls",boundaryProbeCalls).put("tail_probe_calls",tailProbeCalls)
-    .put("observe_process_ms",(System.nanoTime()-startedNanos)/1000000.0).put("timing_scope","activity_analysis_quality_and_identity_windows")
+    .put("embedding_reuses",embeddingReuses)
+     .put("observe_process_ms",(System.nanoTime()-startedNanos)/1000000.0).put("timing_scope","activity_analysis_quality_and_identity_windows")
    events.forEach{(vector,row)->runCatching{evidenceObserver?.invoke(vector,row)}}
    unresolvedLearningSource=source;unresolvedLearning=unresolved.toList()
    return learning
@@ -383,6 +401,7 @@ class StableSpeakerAssignments(
  }
 
  private fun outputWindows(source:String):List<Window> {
+  displayWindows?.let{if(it.first==source)return it.second}
   var result=windows.values.filter{it.source==source}
   val observations=shortWindows.values.filter{it.window.source==source}
    .sortedBy{if(it.verified.isNotEmpty())0 else if(person(it.window)!=null)1 else 2}
@@ -406,6 +425,7 @@ class StableSpeakerAssignments(
      old.copy(start=short.end).takeIf{short.end<old.end})
    }+replacements
   }
+  displayWindows=source to result
   return result
  }
  private fun intervals(source:String,key:String):List<JSONObject> =
@@ -539,7 +559,7 @@ class StableSpeakerAssignments(
  @Synchronized override fun close(){
   if(closed)return;closed=true
   unresolvedLearningSource=null;unresolvedLearning=emptyList()
-  shortWindows.clear()
+  shortWindows.clear();displayWindows=null
   try{matcher.close()}finally{try{tracker.close()}finally{analyzer.close()}}
  }
 }

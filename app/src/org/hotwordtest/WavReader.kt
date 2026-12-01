@@ -10,7 +10,12 @@ object WavReader {
     private const val MAX_BYTES = 50L * 1024 * 1024
     private const val TARGET_RATE = 16000
 
-    fun read16k(input: InputStream): FloatArray {
+    enum class Preprocessing { LEGACY, ANTI_ALIAS }
+
+    /** The existing entry point remains bit-exact for saved inputs and voice-learning workflows. */
+    fun read16k(input: InputStream): FloatArray = read16k(input, Preprocessing.LEGACY)
+
+    fun read16k(input: InputStream, preprocessing: Preprocessing): FloatArray {
         val source = BufferedInputStream(input, 32768)
         var consumed = 0L
         fun byte(): Int {
@@ -80,25 +85,29 @@ object WavReader {
                 require(frames <= sampleRate.toLong() * 1200) { "单个WAV不能超过20分钟" }
                 val outputCount = (frames * TARGET_RATE / sampleRate).toInt()
                 require(outputCount > 0) { "WAV音频太短" }
-                val output = FloatArray(outputCount)
-                var outputIndex = 0
-                var previous = 0f
-                for (index in 0 until frames.toInt()) {
-                    var sum = 0f
-                    repeat(channels) { sum += u16().toShort().toInt() / 32768f }
-                    val current = sum / channels
-                    if (index == 0) {
-                        output[outputIndex++] = current
-                    } else {
-                        while (outputIndex < outputCount && outputIndex.toLong() * sampleRate <= index.toLong() * TARGET_RATE) {
-                            val fraction = (outputIndex.toLong() * sampleRate - (index - 1L) * TARGET_RATE).toFloat() / TARGET_RATE
-                            output[outputIndex++] = previous + (current - previous) * fraction
+                if (preprocessing == Preprocessing.ANTI_ALIAS && (sampleRate != TARGET_RATE || channels == 2)) {
+                    result = WavPreprocessing.read(frames.toInt(), sampleRate, channels, outputCount) { u16().toShort() }
+                } else {
+                    val output = FloatArray(outputCount)
+                    var outputIndex = 0
+                    var previous = 0f
+                    for (index in 0 until frames.toInt()) {
+                        var sum = 0f
+                        repeat(channels) { sum += u16().toShort().toInt() / 32768f }
+                        val current = sum / channels
+                        if (index == 0) {
+                            output[outputIndex++] = current
+                        } else {
+                            while (outputIndex < outputCount && outputIndex.toLong() * sampleRate <= index.toLong() * TARGET_RATE) {
+                                val fraction = (outputIndex.toLong() * sampleRate - (index - 1L) * TARGET_RATE).toFloat() / TARGET_RATE
+                                output[outputIndex++] = previous + (current - previous) * fraction
+                            }
                         }
+                        previous = current
                     }
-                    previous = current
+                    while (outputIndex < outputCount) output[outputIndex++] = previous
+                    result = output
                 }
-                while (outputIndex < outputCount) output[outputIndex++] = previous
-                result = output
             } else {
                 skip(length)
             }

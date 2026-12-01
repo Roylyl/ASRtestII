@@ -14,7 +14,9 @@ internal class ContinuousFileText(
     data class Input(
         val wave: File,
         val sampleCount: Int,
-        val regions: List<TimeAlignedAsr.ContinuousRegion>
+        val regions: List<TimeAlignedAsr.ContinuousRegion>,
+        val preprocessing: WavReader.Preprocessing = WavReader.Preprocessing.LEGACY,
+        val decoded: String? = null
     )
 
     @Volatile var text: String? = original
@@ -24,18 +26,23 @@ internal class ContinuousFileText(
         text?.let { return it }
         if (cancelled()) throw InterruptedException("已取消")
         val parts = mutableListOf<String>()
-        if (inputs.any { it.regions.isNotEmpty() }) {
+        if (inputs.any { it.decoded == null && it.regions.isNotEmpty() }) {
             TimeAlignedAsr.Session(assets, modelDir, SpeakerModels.CAM, hotwords).use { session ->
                 for (input in inputs) {
                     if (cancelled()) throw InterruptedException("已取消")
+                    val decoded = input.decoded
+                    if (decoded != null) {
+                        parts.add(decoded)
+                        continue
+                    }
                     if (input.regions.isEmpty()) continue
-                    val samples = input.wave.inputStream().use(WavReader::read16k)
+                    val samples = input.wave.inputStream().use { WavReader.read16k(it, input.preprocessing) }
                     check(samples.size == input.sampleCount) { "原音频缓存已失效，请重新导入" }
                     val rows = session.transcribeContinuous(samples, input.regions, cancelled)
                     for (i in 0 until rows.length()) parts.add(rows.getJSONObject(i).getString("text"))
                 }
             }
-        }
+        } else parts.addAll(inputs.mapNotNull { it.decoded })
         if (cancelled()) throw InterruptedException("已取消")
         return originalText(parts).also {
             text = it

@@ -9,6 +9,7 @@ import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizerResult
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -214,15 +215,18 @@ object TimeAlignedAsr {
     .put("local_tracks_are_people",false).put("process_ms",0.0).put("model_init_ms",0.0)
   }
 
-  private fun decodeText(samples:FloatArray,start:Int,end:Int,cancelled:()->Boolean):String {
+  private fun decodeResult(samples:FloatArray,start:Int,end:Int,cancelled:()->Boolean):OnlineRecognizerResult {
    if(cancelled())throw InterruptedException("已停止")
    val stream=recognizer.createStream(hotwords)
    return try{
     var pos=start
+     val frame=FloatArray(800)
     while(pos<end){
      if(cancelled())throw InterruptedException("已停止")
      val next=pos+minOf(800,end-pos)
-     stream.acceptWaveform(samples.copyOfRange(pos,next),RATE);pos=next
+      val count=next-pos
+      samples.copyInto(frame,0,pos,next)
+      stream.acceptWaveform(if(count==frame.size)frame else frame.copyOf(count),RATE);pos=next
      while(recognizer.isReady(stream))recognizer.decode(stream)
     }
     // Flush the 1920ms model at EOF without extending source timestamps.
@@ -232,7 +236,7 @@ object TimeAlignedAsr {
      if(cancelled())throw InterruptedException("已停止")
      recognizer.decode(stream)
     }
-    recognizer.getResult(stream).text
+     recognizer.getResult(stream)
    }finally{stream.release()}
   }
 
@@ -246,7 +250,7 @@ object TimeAlignedAsr {
     val start=region.startSample
     val end=region.endSample
     require(start in previousEnd until end&&end<=samples.size&&end-start<=CONTINUOUS_MAX_SAMPLES){"连续正文区间无效"}
-    val text=decodeText(samples,start,end,cancelled)
+     val text=decodeResult(samples,start,end,cancelled).text
     rows.put(JSONObject().put("start_sample",start).put("end_sample",end)
      .put("start_ms",start*1000L/RATE).put("end_ms",end*1000L/RATE).put("text",text))
     previousEnd=end
@@ -256,7 +260,7 @@ object TimeAlignedAsr {
   }
 
   private fun transcribeTurn(samples:FloatArray,turn:Turn,cancelled:()->Boolean):JSONObject {
-   val text=decodeText(samples,turn.start,turn.end,cancelled)
+    val text=decodeResult(samples,turn.start,turn.end,cancelled).text
    val ids=JSONArray();turn.speakers.forEach{ids.put(it)}
    val coverage=JSONArray();if(turn.inVad)coverage.put("vad");if(turn.inDiarization)coverage.put("diarization")
    return JSONObject().put("start_sample",turn.start).put("end_sample",turn.end)
@@ -269,9 +273,71 @@ object TimeAlignedAsr {
     .put("text_source","对该音频区间独立运行X-ASR；短片段和边界可能漏字")
   }
 
+  private data class Attribution(val display:String,val id:String?=null)
+  private data class AttributedText(val start:Int,val end:Int,val text:String,val person:Attribution)
+
+  private fun projectContinuous(samples:FloatArray,out:JSONObject,geometry:List<Turn>,stable:StableSpeakerAssignments,
+                                source:String,cancelled:()->Boolean,progress:Progress?):JSONArray? {
+   val regions=continuousRegions(out,samples.size)
+   val spans=JSONArray().apply{geometry.forEach{put(JSONObject().put("start_sample",it.start).put("end_sample",it.end))}}
+   val evidence=stable.resolve(spans,source,final=true)
+   val rows=JSONArray()
+   val body=mutableListOf<String>()
+   val unknown=Attribution("说话人未识别")
+   val overlap=Attribution("多人重叠")
+   val boundaryGuard=150*RATE/1000
+   var evidenceIndex=0
+   var timedPieces=0
+   var undecidedPieces=0
+   progress?.onTurn(0,regions.size,null)
+   for((index,region) in regions.withIndex()){
+    val result=decodeResult(samples,region.startSample,region.endSample,cancelled)
+    progress?.onTurn(index+1,regions.size,null)
+    val pieces=FileTokenTimeline.split(region.startSample,region.endSample,result.text,result.tokens,result.timestamps)?:return null
+    if(result.text.isEmpty())continue
+    body.add(result.text)
+    val groups=mutableListOf<AttributedText>()
+    for(piece in pieces){
+     while(evidenceIndex<evidence.length()&&evidence.getJSONObject(evidenceIndex).getInt("end_sample")<=piece.start)evidenceIndex++
+     val candidate=evidence.optJSONObject(evidenceIndex)
+     val person=when{
+      !piece.timingUsable||candidate==null->unknown
+      candidate.getInt("start_sample")>=piece.end->unknown
+      candidate.optString("speaker_display")=="多人重叠"->overlap
+      candidate.getInt("start_sample")>piece.start-boundaryGuard||candidate.getInt("end_sample")<piece.end+boundaryGuard->unknown
+      candidate.optJSONObject("speaker_identity_provenance")?.optString("method")!="pure_activity_voice_evidence"->unknown
+      else->candidate.optString("stable_speaker_id").takeIf{it.isNotEmpty()}
+       ?.let{Attribution(candidate.getString("speaker_display"),it)}?:unknown
+     }
+     if(piece.timingUsable)timedPieces++ else undecidedPieces++
+     val last=groups.lastOrNull()
+     if(last!=null&&last.person==person&&last.end==piece.start){
+      groups[groups.lastIndex]=last.copy(end=piece.end,text=last.text+piece.text)
+     }else groups.add(AttributedText(piece.start,piece.end,piece.text,person))
+    }
+    check(groups.joinToString(""){it.text}==result.text){"连续转写正文不一致"}
+    groups.forEach{group->
+     rows.put(JSONObject().put("start_sample",group.start).put("end_sample",group.end)
+      .put("start_ms",group.start*1000L/RATE).put("end_ms",group.end*1000L/RATE)
+      .put("text",group.text).put("speaker_id",JSONObject.NULL).put("speaker_candidates",JSONArray())
+      .put("speaker_display",group.person.display).put("stable_speaker_id",group.person.id?:JSONObject.NULL)
+      .put("recognition_status","completed").put("association_status","predicted_token_projection")
+      .put("speaker_identity_provenance",JSONObject().put("method","display_only_token_projection").put("learning_allowed",false))
+      .put("time_source","16kHz原音坐标，词元位置是预测时间"))
+    }
+   }
+   if(body.isNotEmpty()&&timedPieces==0)return null
+   if(cancelled())throw InterruptedException("已停止")
+   out.put("continuous_text_original",body.joinToString("\n"))
+    .put("word_timestamp_status","approximate_token_projection")
+    .put("file_asr_alignment","continuous_token_projection")
+    .put("token_timing",JSONObject().put("usable_pieces",timedPieces).put("unusable_pieces",undecidedPieces))
+   return rows
+  }
+
   @JvmOverloads fun process(samples:FloatArray,cancelled:()->Boolean={false},
               cachedDiarization:JSONObject?=null,cachedSourceGroup:String?=null,progress:Progress?=null,
-              source:String="file:"+java.util.UUID.randomUUID().toString()):JSONObject {
+              source:String="file:"+java.util.UUID.randomUUID().toString(),continuousSpeakerText:Boolean=false):JSONObject {
    learningCandidates=emptyList();unresolvedLearningCandidates=emptyList()
    if(cancelled())throw InterruptedException("已停止")
    val fileStart=SystemClock.elapsedRealtimeNanos()
@@ -315,24 +381,37 @@ object TimeAlignedAsr {
     }
     merged
    }
-   progress?.onTurn(0,intervals.size,null)
-   for(turn in intervals){
-    val entry=transcribeTurn(samples,turn,cancelled)
-    turns.put(entry)
-    val preview=if(stable!=null)stable.resolve(JSONArray().put(entry),source).getJSONObject(0)
-      else JSONObject(entry.toString()).put("speaker_display",if(turn.speakers.size>1)"多人重叠" else "说话人未识别")
-    progress?.onTurn(turns.length(),intervals.size,preview)
+    val projected=if(continuousSpeakerText&&stable!=null)try{
+     projectContinuous(samples,out,intervals,stable,source,cancelled,progress)
+    }catch(e:InterruptedException){throw e}catch(e:Exception){
+     Log.w("HotwordTest","连续解码无法完成，改用分段转写",e);null
+    } else null
+    if(projected!=null){
+     turns=projected
+     learningCandidates=emptyList()
+     unresolvedLearningCandidates=emptyList()
+    }else{
+     if(continuousSpeakerText)out.put("file_asr_alignment","legacy_fallback")
+     progress?.onTurn(0,intervals.size,null)
+     for(turn in intervals){
+      val entry=transcribeTurn(samples,turn,cancelled)
+      turns.put(entry)
+      val preview=if(stable!=null)stable.resolve(JSONArray().put(entry),source).getJSONObject(0)
+        else JSONObject(entry.toString()).put("speaker_display",if(turn.speakers.size>1)"多人重叠" else "说话人未识别")
+      progress?.onTurn(turns.length(),intervals.size,preview)
+     }
+     progress?.onGrouping()
+     if(stable!=null)turns=stable.resolve(turns,source,final=true)
    }
-   progress?.onGrouping()
-   if(stable!=null)turns=stable.resolve(turns,source,final=true)
    out.put("offline_voice_grouping",JSONObject().put("method","independent_raw_activity_windows_v3")
     .put("minimum_new_speaker_windows",2).put("minimum_new_speaker_samples",6*RATE)
     .put("new_speaker_max_similarity",decisionConfig.newSpeakerMax).put("strong_match",decisionConfig.strongMatch)
     .put("raw_window_ids_used_for_identity",false))
    val turnsEnded=SystemClock.elapsedRealtimeNanos()
    out.put("speaker_turn_transcripts",turns)
-    .put("speaker_turn_alignment_status","speaker_activity_intervals_independent_asr")
-    .put("speaker_turn_note","按VAD与说话人活动的并集切分音频并独立转写；仅为模型预测，重叠及短片段可能丢字；asr_segments仅记录VAD时间")
+     .put("speaker_turn_alignment_status",if(projected==null)"speaker_activity_intervals_independent_asr" else "continuous_token_projection")
+     .put("speaker_turn_note",if(projected==null)"按VAD与说话人活动的并集切分音频并独立转写；仅为模型预测，重叠及短片段可能丢字；asr_segments仅记录VAD时间"
+      else "正文来自连续解码；词元位置用于近似对齐，换人与证据不足的区间保留待定")
     .put("voice_group_candidate_scope","同一任务内跨文件按声纹归组。新人物需至少2个独立纯净窗口累计6秒支持；短回答只有前后确认同人且原始活动不冲突时才回填。")
     .put("speaker_turn_process_ms",(turnsEnded-turnsStarted)/1000000.0)
    if(stable!=null){
