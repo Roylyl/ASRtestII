@@ -11,11 +11,14 @@ object WavReader {
     private const val TARGET_RATE = 16000
 
     enum class Preprocessing { LEGACY, ANTI_ALIAS }
+    internal data class Decoded(val samples: FloatArray, val inputRate: Int, val channels: Int, val antialiasApplied: Boolean)
 
     /** The existing entry point remains bit-exact for saved inputs and voice-learning workflows. */
     fun read16k(input: InputStream): FloatArray = read16k(input, Preprocessing.LEGACY)
 
-    fun read16k(input: InputStream, preprocessing: Preprocessing): FloatArray {
+    fun read16k(input: InputStream, preprocessing: Preprocessing): FloatArray = readWithFormat(input, preprocessing).samples
+
+    internal fun readWithFormat(input: InputStream, preprocessing: Preprocessing): Decoded {
         val source = BufferedInputStream(input, 32768)
         var consumed = 0L
         fun byte(): Int {
@@ -47,7 +50,7 @@ object WavReader {
         var sampleRate = 0
         var channels = 0
         var blockAlign = 0
-        var result: FloatArray? = null
+        var result: Decoded? = null
         while (consumed < riffEnd) {
             // Some PCM recordings overstate RIFF size. Only accept real EOF at
             // a fully parsed chunk boundary after a complete nonempty data chunk.
@@ -85,8 +88,9 @@ object WavReader {
                 require(frames <= sampleRate.toLong() * 1200) { "单个WAV不能超过20分钟" }
                 val outputCount = (frames * TARGET_RATE / sampleRate).toInt()
                 require(outputCount > 0) { "WAV音频太短" }
-                if (preprocessing == Preprocessing.ANTI_ALIAS && (sampleRate != TARGET_RATE || channels == 2)) {
-                    result = WavPreprocessing.read(frames.toInt(), sampleRate, channels, outputCount) { u16().toShort() }
+                val antialiasApplied = preprocessing == Preprocessing.ANTI_ALIAS && (sampleRate != TARGET_RATE || channels == 2)
+                val samples = if (antialiasApplied) {
+                    WavPreprocessing.read(frames.toInt(), sampleRate, channels, outputCount) { u16().toShort() }
                 } else {
                     val output = FloatArray(outputCount)
                     var outputIndex = 0
@@ -106,8 +110,9 @@ object WavReader {
                         previous = current
                     }
                     while (outputIndex < outputCount) output[outputIndex++] = previous
-                    result = output
+                    output
                 }
+                result = Decoded(samples, sampleRate, channels, antialiasApplied)
             } else {
                 skip(length)
             }

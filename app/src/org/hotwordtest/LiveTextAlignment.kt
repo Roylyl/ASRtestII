@@ -2,25 +2,35 @@ package org.hotwordtest
 
 /** Places boundaries on the primary transcript only when the split decoding preserves its content. */
 internal object LiveTextAlignment {
- private fun isPresentation(c:Char):Boolean = c.isWhitespace() || c in "，。！？；：、,.!?;:"
+    sealed interface Result {
+        data class Aligned(val texts: List<String>) : Result
+        enum class Fallback(val status: String) : Result {
+            EMPTY("speaker_turn_empty_asr"),
+            CONTENT_MISMATCH("speaker_turn_text_mismatch")
+        }
+    }
 
- fun preserve(primary:String,split:List<String>):List<String>? {
-  if(split.isEmpty())return null
-  if(split.size==1)return listOf(primary)
-  val primaryIndices=primary.indices.filterNot{isPresentation(primary[it])}
-  if(primaryIndices.isEmpty())return null
-  val counts=split.map{row->row.count{!isPresentation(it)}}
-  if(split.joinToString("").filterNot(::isPresentation)!=primary.filterNot(::isPresentation))return null
+    private fun isPresentation(character: Char): Boolean =
+        character.isWhitespace() || character in "，。！？；：、,.!?;:"
 
-  val last=counts.indexOfLast{it>0}
-  var sourceStart=0
-  var consumed=0
-  return counts.mapIndexed{index,count->
-   if(count==0)"" else {
-    consumed+=count
-    val sourceEnd=if(index==last)primary.length else primaryIndices[consumed]
-    primary.substring(sourceStart,sourceEnd).also{sourceStart=sourceEnd}
-   }
-  }
- }
+    fun preserve(primary: String, split: List<String>): Result {
+        val content = split.map { it.filterNot(::isPresentation) }
+        val last = content.indexOfLast { it.isNotEmpty() }
+        if (last < 0) return Result.Fallback.EMPTY
+        if (content.joinToString("") != primary.filterNot(::isPresentation)) {
+            return Result.Fallback.CONTENT_MISMATCH
+        }
+
+        val primaryIndices = primary.indices.filterNot { isPresentation(primary[it]) }
+        var sourceStart = 0
+        var consumed = 0
+        val texts = content.mapIndexed { index, text ->
+            if (text.isEmpty()) "" else {
+                consumed += text.length
+                val sourceEnd = if (index == last) primary.length else primaryIndices[consumed]
+                primary.substring(sourceStart, sourceEnd).also { sourceStart = sourceEnd }
+            }
+        }
+        return Result.Aligned(texts)
+    }
 }

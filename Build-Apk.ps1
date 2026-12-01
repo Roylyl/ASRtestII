@@ -232,6 +232,19 @@ try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $assetsDirectory $relative),
                 ('assets/' + $relative), [IO.Compression.CompressionLevel]::NoCompression) | Out-Null
         }
+        $git = Get-Command git -ErrorAction SilentlyContinue
+        if ($git -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git'))) {
+            $revision = & $git.Source -C $PSScriptRoot rev-parse HEAD
+            if ($LASTEXITCODE -eq 0 -and $revision -match '^[0-9a-f]{40,64}$') {
+                $changes = @(& $git.Source -C $PSScriptRoot status --porcelain)
+                $state = if ($LASTEXITCODE -ne 0) { 'unknown' } elseif ($changes.Count -gt 0) { 'modified' } else { 'clean' }
+                $entry = $archive.CreateEntry('assets/build_source_revision.txt').Open()
+                try {
+                    $metadataText = [Text.Encoding]::UTF8.GetBytes("$revision`n$state`n")
+                    $entry.Write($metadataText, 0, $metadataText.Length)
+                } finally { $entry.Dispose() }
+            }
+        }
         foreach ($notice in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $buildSourceRoot $notice),
                 ('assets/licenses/' + $notice), [IO.Compression.CompressionLevel]::Optimal) | Out-Null

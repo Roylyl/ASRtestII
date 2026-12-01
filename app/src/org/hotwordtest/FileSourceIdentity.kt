@@ -54,6 +54,7 @@ internal object FileSourceIdentity {
   if(!source.startsWith(PCM_PREFIX)||source.length<=end+1||source[end]!=':')return null
   return source.substring(PCM_PREFIX.length,end).takeIf{it.all{digit->digit in HEX}}
  }
+ fun diagnosticId(source:String):String?=fingerprint(source)?.let{PCM_PREFIX+it}
  /** Old versions identified ZIP entries only by archive URI and name. Treat a
   * legacy match as ambiguous for deduplication, never as proof of entry identity. */
  private fun legacyAlias(source:String):String? {
