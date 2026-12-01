@@ -36,7 +36,8 @@ fun main() {
         JSONArray().put(row(0, 12001)).put(row(12001, 20000)).put(row(20000, 30000))))
 
     val output = JSONArray()
-    ContinuousSpeakerProjection.Projector(reviewed).append(pieces, output)
+    val projector = ContinuousSpeakerProjection.Projector(reviewed)
+    projector.append(pieces, output)
     val rows = List(output.length()) { output.getJSONObject(it) }
     check(rows.joinToString("") { it.getString("text") } == pieces.joinToString("") { it.text })
     check(rows[0].isNull("stable_speaker_id"))
@@ -47,5 +48,37 @@ fun main() {
     check(rows[3].getString("speaker_display") == "多人重叠")
     check(rows[4].isNull("stable_speaker_id"))
     check(rows.all { !it.getJSONObject("speaker_identity_provenance").getBoolean("learning_allowed") })
-    println("PASS acoustic review boundaries, text preservation, guarded labels, overlap and read-only projection")
+    val counts = projector.diagnostics()
+    check(counts.getInt("projected_visible") == 1)
+    check(counts.getInt("projector_guard") == 1)
+    check(counts.getInt("overlap_evidence") == 2)
+    check(counts.getInt("timing_unavailable") == 1)
+
+    fun confirmed(start: Int, end: Int, id: String, method: String = "pure_activity_voice_evidence") =
+        row(start, end).put("stable_speaker_id", id).put("speaker_display", id)
+            .put("speaker_identity_provenance", JSONObject().put("method", method))
+    val shortEvidence = JSONArray().put(row(0, 1600))
+        .put(confirmed(1600, 6400, "anonymous:S1", "shifted_activity_independent_anchors"))
+        .put(row(6400, 8000))
+    val shortAnswer = JSONArray()
+    ContinuousSpeakerProjection.Projector(shortEvidence).append(
+        listOf(FileTokenTimeline.Piece(3999, 4001, "嗯", true)), shortAnswer
+    )
+    val shortRow = shortAnswer.getJSONObject(0)
+    check(shortRow.getString("text") == "嗯" && shortRow.isNull("stable_speaker_id"))
+    val shortReason = shortRow.getJSONObject("speaker_identity_provenance").getJSONObject("projection_reasons")
+    check(shortReason.getInt("projector_guard") == 1)
+
+    val speakers = JSONArray().put(confirmed(0, 12000, "anonymous:S1"))
+        .put(confirmed(12000, 20000, "anonymous:S2"))
+        .put(row(20000, 26000).put("speaker_display", "多人重叠"))
+    val boundaryOutput = JSONArray()
+    val boundaries = ContinuousSpeakerProjection.Projector(speakers)
+    boundaries.append(listOf(FileTokenTimeline.Piece(11500, 12500, "换人", true),
+        FileTokenTimeline.Piece(19600, 20500, "重叠边缘", true)), boundaryOutput)
+    check(boundaryOutput.getJSONObject(0).isNull("stable_speaker_id"))
+    check(boundaryOutput.getJSONObject(1).isNull("stable_speaker_id"))
+    check(boundaries.diagnostics().getInt("competing_speakers") == 1)
+    check(boundaries.diagnostics().getInt("overlap_evidence") == 1)
+    println("PASS text, guarded labels, half-second core, crossing speakers, overlap and projection diagnostics")
 }

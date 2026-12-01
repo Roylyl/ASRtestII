@@ -64,11 +64,49 @@ internal object ContinuousSpeakerProjection {
         var end: Int,
         val text: StringBuilder,
         val person: Attribution,
-        val methods: MutableSet<String>
+        val methods: MutableSet<String>,
+        val projectionReasons: JSONObject = JSONObject()
     )
 
     class Projector(private val evidence: JSONArray) {
         private var index = 0
+        private val reasons = JSONObject()
+
+        fun diagnostics() = JSONObject(reasons.toString())
+
+        private fun count(target: JSONObject, reason: String) {
+            target.put(reason, target.optInt(reason) + 1)
+        }
+
+        /** Inspect opposing evidence for diagnostics without altering the first-interval decision. */
+        private fun blockedReason(piece: FileTokenTimeline.Piece): String {
+            var hasActivity = false
+            var unsupported = false
+            var id: String? = null
+            for (i in index until evidence.length()) {
+                val row = evidence.getJSONObject(i)
+                if (row.getInt("start_sample") >= piece.end) break
+                if (row.getInt("end_sample") <= piece.start) continue
+                hasActivity = true
+                if (row.optString("speaker_display") == overlap.display) return "overlap_evidence"
+                val provenance = row.optJSONObject("speaker_identity_provenance")
+                if (row.optString("association_status") == "conflicting_speaker_evidence" ||
+                    provenance?.optString("method") == "conflicting_voice_evidence") return "competing_speakers"
+                val candidate = (row.opt("stable_speaker_id") as? String)?.takeIf { it.isNotBlank() } ?: continue
+                if (!accepted(provenance)) {
+                    unsupported = true
+                } else {
+                    if (id != null && candidate != id) return "competing_speakers"
+                    id = candidate
+                }
+            }
+            return when {
+                id != null -> "projector_guard"
+                unsupported -> "unsupported_acoustic_provenance"
+                hasActivity -> "no_confirmed_acoustic_label"
+                else -> "no_acoustic_activity"
+            }
+        }
 
         /** Called in source order. Each region keeps its original X-ASR text exactly. */
         fun append(pieces: List<FileTokenTimeline.Piece>, rows: JSONArray) {
@@ -87,18 +125,27 @@ internal object ContinuousSpeakerProjection {
                         ?.let { Attribution(candidate.getString("speaker_display"), it) } ?: unknown
                 }
                 val method = provenance?.optString("method").orEmpty().takeIf { person.id != null && it.isNotBlank() }
+                val reason = when {
+                    !piece.timingUsable -> "timing_unavailable"
+                    person.id != null -> "projected_visible"
+                    person == overlap -> "overlap_evidence"
+                    else -> blockedReason(piece)
+                }
+                count(reasons, reason)
                 val previous = groups.lastOrNull()
                 if (previous != null && previous.person == person && previous.end == piece.start) {
                     previous.end = piece.end
                     previous.text.append(piece.text)
                     if (method != null) previous.methods.add(method)
+                    count(previous.projectionReasons, reason)
                 } else {
                     groups += Group(piece.start, piece.end, StringBuilder(piece.text), person,
-                        if (method == null) mutableSetOf() else mutableSetOf(method))
+                        if (method == null) mutableSetOf() else mutableSetOf(method)).also { count(it.projectionReasons, reason) }
                 }
             }
             for (group in groups) {
                 val provenance = JSONObject().put("method", "display_only_token_projection").put("learning_allowed", false)
+                    .put("projection_reasons", group.projectionReasons)
                 if (group.methods.isNotEmpty()) provenance.put("acoustic_review_methods", JSONArray(group.methods.toList()))
                 rows.put(JSONObject().put("start_sample", group.start).put("end_sample", group.end)
                     .put("start_ms", group.start / 16L).put("end_ms", group.end / 16L)

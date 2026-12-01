@@ -286,7 +286,8 @@ object TimeAlignedAsr {
    for((index,region) in regions.withIndex()){
     val result=decodeResult(samples,region.startSample,region.endSample,cancelled)
     progress?.onTurn(index+1,regions.size,null)
-    val pieces=FileTokenTimeline.split(region.startSample,region.endSample,result.text,result.tokens,result.timestamps)?:return null
+    val pieces=FileTokenTimeline.split(region.startSample,region.endSample,result.text,result.tokens,result.timestamps)
+    if(pieces==null){out.put("continuous_fallback_reason","invalid_token_timing");return null}
     if(result.text.isEmpty())continue
     check(pieces.joinToString(""){it.text}==result.text){"连续转写正文不一致"}
     val timed=pieces.count{it.timingUsable}
@@ -294,7 +295,7 @@ object TimeAlignedAsr {
     untimedPieces+=pieces.size-timed
     decoded.add(DecodedContinuousRegion(result.text,pieces))
    }
-   if(decoded.isNotEmpty()&&timedPieces==0)return null
+   if(decoded.isNotEmpty()&&timedPieces==0){out.put("continuous_fallback_reason","no_usable_token_timing");return null}
    if(cancelled())throw InterruptedException("已停止")
    val spans=JSONArray().apply{geometry.forEach{put(JSONObject().put("start_sample",it.start).put("end_sample",it.end))}}
    val evidence=stable.resolve(spans,source,final=true)
@@ -302,9 +303,13 @@ object TimeAlignedAsr {
    val reviewed=if(reviewActivity!=null&&rawActivity!=null&&timedPieces>0)try{
     val acousticRows=ContinuousSpeakerProjection.reviewRows(evidence,decoded.asSequence().flatMap{it.pieces.asSequence()})
     val rows=reviewActivity(rawActivity,acousticRows)
-    check(ContinuousSpeakerProjection.preservesAcousticRanges(evidence,rows)){"分人复核修改了原活动范围"}
-    out.put("continuous_activity_review",JSONObject().put("status","completed"))
-    rows
+    if(ContinuousSpeakerProjection.preservesAcousticRanges(evidence,rows)){
+     out.put("continuous_activity_review",JSONObject().put("status","completed"))
+     rows
+    }else{
+     out.put("continuous_activity_review",JSONObject().put("status","fallback").put("reason","acoustic_range_changed"))
+     evidence
+    }
    }catch(e:InterruptedException){throw e}catch(e:Exception){
     Log.w("HotwordTest","连续正文人物复核失败，保留原活动证据",e)
     out.put("continuous_activity_review",JSONObject().put("status","fallback").put("reason",e.javaClass.simpleName))
@@ -317,7 +322,8 @@ object TimeAlignedAsr {
    out.put("continuous_text_original",decoded.joinToString("\n"){it.text})
     .put("word_timestamp_status","approximate_token_projection")
     .put("file_asr_alignment","continuous_token_projection")
-    .put("token_timing",JSONObject().put("usable_pieces",timedPieces).put("unusable_pieces",untimedPieces))
+    .put("token_timing",JSONObject().put("usable_pieces",timedPieces).put("unusable_pieces",untimedPieces)
+     .put("projection_reasons",projector.diagnostics()))
    return rows
   }
 
@@ -371,6 +377,7 @@ object TimeAlignedAsr {
     val projected=if(continuousSpeakerText&&stable!=null)try{
      projectContinuous(samples,out,intervals,stable,source,cancelled,progress,reviewContinuousActivity)
     }catch(e:InterruptedException){throw e}catch(e:Exception){
+     out.put("continuous_fallback_reason","continuous_projection_error").put("continuous_fallback_detail",e.javaClass.simpleName)
      Log.w("HotwordTest","连续解码无法完成，改用分段转写",e);null
     } else null
     if(projected!=null){
@@ -378,7 +385,10 @@ object TimeAlignedAsr {
      learningCandidates=emptyList()
      unresolvedLearningCandidates=emptyList()
     }else{
-     if(continuousSpeakerText)out.put("file_asr_alignment","legacy_fallback")
+     if(continuousSpeakerText){
+      out.put("file_asr_alignment","legacy_fallback")
+      if(stable==null)out.put("continuous_fallback_reason","acoustic_evidence_unavailable")
+     }
      progress?.onTurn(0,intervals.size,null)
      for(turn in intervals){
       val entry=transcribeTurn(samples,turn,cancelled)
