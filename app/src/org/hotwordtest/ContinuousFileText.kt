@@ -2,9 +2,6 @@ package org.hotwordtest
 
 import android.content.res.AssetManager
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.attribute.FileTime
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -56,19 +53,17 @@ internal class ContinuousFileText(
         }
     }
 
-    /** Snapshot the app-private model files without rereading the large immutable weights. */
+    /** Bind to the installed content signatures and the hotwords used for the original task. */
     internal class ModelBinding private constructor(
         private val directory: File,
         private val hotwords: String,
-        private val files: List<ModelFile>
+        private val files: Map<String, RecognizerModelCache.FileIdentity>,
+        val contentSignatures: Map<String, String>?
     ) {
-        private data class ModelFile(
-            val bytes: Long, val updated: FileTime, val created: FileTime, val key: Any?
-        )
-
         fun matches(directory: File, hotwords: String): Boolean = try {
             val current = capture(directory, hotwords)
-            this.directory == current.directory && this.hotwords == current.hotwords && files == current.files
+            this.directory == current.directory && this.hotwords == current.hotwords && files == current.files &&
+                contentSignatures == current.contentSignatures
         } catch (_: Exception) {
             false
         }
@@ -76,19 +71,16 @@ internal class ContinuousFileText(
         companion object {
             fun capture(directory: File, hotwords: String): ModelBinding {
                 val root = directory.canonicalFile
-                val names = listOf("encoder-1920ms.onnx", "decoder-1920ms.onnx", "joiner-1920ms.onnx", "tokens.txt") +
-                    if (hotwords.isEmpty()) emptyList() else listOf("bpe.vocab")
-                val files = names.map { name ->
-                    val attributes = Files.readAttributes(File(root, name).toPath(), BasicFileAttributes::class.java)
-                    check(attributes.isRegularFile && attributes.size() > 0) { "连续正文识别模型不可用" }
-                    ModelFile(attributes.size(), attributes.lastModifiedTime(), attributes.creationTime(), attributes.fileKey())
-                }
-                return ModelBinding(root, hotwords, files)
+                val identities = RecognizerModelCache.names(hotwords)
+                    .associateWith { name -> RecognizerModelCache.identity(File(root, name)) }
+                return ModelBinding(root, hotwords, identities, RecognizerModelCache.installedSignatures(root, identities))
             }
         }
     }
 
     @Volatile private var cachedText: String? = original
+    @Volatile var remainingTemporaryFiles: Int? = null
+        private set
 
     val text: String?
         get() = cachedText?.takeIf { modelBinding?.matches(modelDir, hotwords) != false }
@@ -114,7 +106,7 @@ internal class ContinuousFileText(
             if (cancelled()) throw InterruptedException("已取消")
         }
         fun ensureModel() {
-            check(modelBinding?.matches(modelDir, hotwords) != false) { "连续正文识别模型已改变，请重新导入" }
+            check(modelBinding?.matches(modelDir, hotwords) != false) { CACHE_EXPIRED }
         }
         ensureActive()
         ensureModel()
@@ -143,10 +135,29 @@ internal class ContinuousFileText(
     fun releaseAudio() {
         val folder = inputFolder ?: return
         folder.listFiles()?.forEach { it.delete() }
-        folder.delete()
+        remainingTemporaryFiles = if (folder.delete() || !folder.exists()) 0 else folder.list()?.size ?: 1
     }
 
     companion object {
+        const val CACHE_EXPIRED = "连续正文缓存已失效，请重新导入"
+
+        /** A resumed result may use a saved plan or pre-attribution VAD, never the speaker rows. */
+        fun prepareRegions(
+            record: JSONObject,
+            sampleCount: Int,
+            rawVad: JSONArray?,
+            usesSpeaker: Boolean
+        ): List<TimeAlignedAsr.ContinuousRegion> {
+            if (record.has("continuous_asr_regions")) return restoreRegions(record.getJSONArray("continuous_asr_regions"))
+            val oldPlainVad = !usesSpeaker && record.optString("mode") == "vad_segments" &&
+                !record.has("speaker_turn_transcripts")
+            val vad = rawVad ?: record.optJSONArray("asr_segments")
+                ?: if (oldPlainVad) record.optJSONArray("segments") else null
+            checkNotNull(vad) { CACHE_EXPIRED }
+            val evidence = JSONObject().put("asr_segments", vad)
+                .put("raw_speech_activity", record.optJSONObject("raw_speech_activity"))
+            return TimeAlignedAsr.continuousRegions(evidence, sampleCount)
+        }
         fun freezeRegions(regions: List<TimeAlignedAsr.ContinuousRegion>): JSONArray = JSONArray().apply {
             for ((start, end) in regions) put(JSONObject().put("start_sample", start).put("end_sample", end))
         }

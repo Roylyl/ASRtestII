@@ -4,7 +4,11 @@ import android.content.Context
 import java.io.File
 
 internal object RecordingModels {
- @Synchronized fun ensureModels(context: Context):File{val dir=File(context.filesDir,"model-1920");dir.mkdirs();for(n in listOf("encoder-1920ms.onnx","decoder-1920ms.onnx","joiner-1920ms.onnx","tokens.txt","bpe.vocab")){val file=File(dir,n);if(!file.exists()||file.length()==0L){val tmp=File(dir,"$n.tmp");context.assets.open("models/1920/$n").use{input->tmp.outputStream().use{input.copyTo(it)}};check(tmp.renameTo(file)){"模型文件准备失败"}}};return dir}
+ @Synchronized fun ensureModels(context: Context):File {
+  val directory=File(context.filesDir,"model-1920")
+  RecognizerModelCache.prepare(directory,File(context.applicationInfo.sourceDir))
+  return directory
+ }
  fun hotwordString(context: Context, terms:List<Pair<String,Float>>):String {
   val tokens=context.assets.open("models/1920/tokens.txt").bufferedReader().use{it.readLines()}.mapNotNull{it.substringBeforeLast(' ',"").takeIf{x->x.isNotEmpty()}}.toHashSet()
   return terms.map{ (word,score) ->

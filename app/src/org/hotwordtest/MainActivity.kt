@@ -27,9 +27,10 @@ class MainActivity:Activity(){
   const val RESUME_ZIP_REQUEST=47
  }
  private var continuousFileText:ContinuousFileText?=null
+ private var continuousFileTextUnavailable=false
  private var continuousRunning=false
  private var continuousDialog:android.app.AlertDialog?=null
- private var pendingContinuousExport:String?=null
+ private var pendingContinuousExport:ContinuousFileText?=null
  private val blue=Color.rgb(0,122,255); private val bg=Color.rgb(242,242,247)
  private val groups get() = WordPacks.groups
  private val prefs by lazy { getSharedPreferences("hotword_test",0) }
@@ -448,13 +449,18 @@ class MainActivity:Activity(){
  private fun clearContinuousFileText(){
   val previous=continuousFileText
   continuousFileText=null
+  continuousFileTextUnavailable=false
   continuousDialog?.dismiss()
   if(!continuousRunning)previous?.releaseAudio()
  }
 
  private fun openContinuousFileText(){
-  val source=continuousFileText?:return
   if(!idleForReview()||continuousDialog!=null)return
+  val source=continuousFileText
+  if(source==null){
+   if(continuousFileTextUnavailable)Toast.makeText(this,ContinuousFileText.CACHE_EXPIRED,Toast.LENGTH_LONG).show()
+   return
+  }
   val cancelled=AtomicBoolean(false)
   val output=text("正在本地生成连续正文…",17,Color.BLACK).apply{
    setTextIsSelectable(true)
@@ -482,19 +488,25 @@ class MainActivity:Activity(){
    copy.isEnabled=value.isNotEmpty()
    export.isEnabled=value.isNotEmpty()
   }
+  fun showExpired(){
+   output.text=ContinuousFileText.CACHE_EXPIRED
+   copy.isEnabled=false
+   export.isEnabled=false
+  }
   copy.isEnabled=false
   export.isEnabled=false
   copy.setOnClickListener{
-   val value=source.text?:return@setOnClickListener
+   val value=source.text
+   if(value==null){showExpired();return@setOnClickListener}
    dialogTap(dialog)
    getSystemService(android.content.ClipboardManager::class.java)
     .setPrimaryClip(android.content.ClipData.newPlainText("连续正文",value))
    Toast.makeText(this,"已复制",Toast.LENGTH_SHORT).show()
   }
   export.setOnClickListener{
-   val value=source.text?:return@setOnClickListener
+   if(source.text==null){showExpired();return@setOnClickListener}
    dialogTap(dialog)
-   exportContinuousFileText(value)
+   exportContinuousFileText(source)
   }
   val cached=source.text
   if(cached!=null){showOriginal(cached);return}
@@ -505,9 +517,13 @@ class MainActivity:Activity(){
    runOnUiThread{
     continuousRunning=false
     if(destroyed||continuousFileText!==source){source.releaseAudio();return@runOnUiThread}
+    source.remainingTemporaryFiles?.let{remaining->
+     android.util.Log.i("HotwordTest","连续正文临时音频回收，剩余文件数=$remaining")
+    }
     if(!cancelled.get()){
      result.fold(::showOriginal){error->
-      output.text="生成失败：${error.message?:error.javaClass.simpleName}。关闭后可重试。"
+      if(error.message==ContinuousFileText.CACHE_EXPIRED)showExpired()
+      else output.text="生成失败：${error.message?:error.javaClass.simpleName}。关闭后可重试。"
      }
     }
     refreshPolishUi()
@@ -515,14 +531,14 @@ class MainActivity:Activity(){
   }.start()
  }
 
- private fun exportContinuousFileText(value:String){
+ private fun exportContinuousFileText(source:ContinuousFileText){
   if(pendingContinuousExport!=null)return
   val pick=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
    addCategory(Intent.CATEGORY_OPENABLE)
    type="text/plain"
    putExtra(Intent.EXTRA_TITLE,"连续正文.txt")
   }
-  pendingContinuousExport=value
+  pendingContinuousExport=source
   try{startActivityForResult(pick,CONTINUOUS_EXPORT_REQUEST)}
   catch(e:Exception){
    pendingContinuousExport=null
@@ -531,9 +547,14 @@ class MainActivity:Activity(){
  }
 
  private fun finishContinuousExport(uri:Uri?,resultCode:Int){
-  val value=pendingContinuousExport
+  val source=pendingContinuousExport
   pendingContinuousExport=null
-  if(resultCode!=Activity.RESULT_OK||uri==null||value==null)return
+  if(resultCode!=Activity.RESULT_OK||uri==null||source==null)return
+  val value=source.text
+  if(value==null){
+   Toast.makeText(this,ContinuousFileText.CACHE_EXPIRED,Toast.LENGTH_LONG).show()
+   return
+  }
   Thread{
    val result=runCatching{
     val stream=contentResolver.openOutputStream(uri,"wt")?:error("无法写入所选位置")
@@ -548,7 +569,7 @@ class MainActivity:Activity(){
  private fun resultHeading(title:String):LinearLayout=LinearLayout(this).apply{
   orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
   addView(text(title,18,Color.BLACK).apply{setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
-  if(title=="识别结果"&&continuousFileText!=null)addView(text("连续正文",14,blue).apply{
+  if(title=="识别结果"&&(continuousFileText!=null||continuousFileTextUnavailable))addView(text("连续正文",14,blue).apply{
    minWidth=dp(72);minHeight=dp(44);gravity=Gravity.CENTER
    onHapticClick{openContinuousFileText()}
   },LinearLayout.LayoutParams(-2,-2))
@@ -1350,6 +1371,7 @@ class MainActivity:Activity(){
    val readableOutput=StringBuilder()
    fun currentOutput()=if(probe)output.toString() else readableOutput.toString()
    var continuousResult:ContinuousFileText?=null
+   var continuousUnavailable=false
    var journal:FileTranscriptJournal?=null
    var journalFailed=false
    var allFilesCompleted=false
@@ -1416,8 +1438,10 @@ class MainActivity:Activity(){
        else basicVoice!!.recoveryTemplateId()
       val models=linkedMapOf<String,String>()
       fun fingerprint(input:()->java.io.InputStream)=input().use{FileBatchResume.digestInput(it){!startRequested}}
-      for(file in listOf("encoder-1920ms.onnx","decoder-1920ms.onnx","joiner-1920ms.onnx","tokens.txt")+
-       if(hot.isEmpty())emptyList() else listOf("bpe.vocab"))models["asr/$file"]=fingerprint{File(model,file).inputStream()}
+      val installedSignatures=continuousModel?.contentSignatures
+      for(file in RecognizerModelCache.names(hot)){
+       models["asr/$file"]=installedSignatures?.get(file)?:fingerprint{File(model,file).inputStream()}
+      }
       val acousticAssets=listOf(VadModelFactory.asset(vadKey),VadModelFactory.asset(VadModelFactory.SILERO),
        SpeakerModels.asset(speakerKey),SpeakerModels.asset(SpeakerModels.CAM),SpeakerModels.asset(SpeakerModels.ERES),
        "models/pyannote-segmentation.onnx").distinct()
@@ -1681,18 +1705,13 @@ class MainActivity:Activity(){
      if(!probe&&count!=null&&record.optString("status")=="completed"){
       if(useVad){
        try{
-        val evidence=continuousVadSegments?.let{segments->org.json.JSONObject().put("asr_segments",segments)
-         .put("raw_speech_activity",record.optJSONObject("raw_speech_activity"))}?:record
         val decoded=record.optString("continuous_text_original").takeIf{record.has("continuous_text_original")}
-        val storedRegions=record.optJSONArray("continuous_asr_regions")
-        val regions=when{
-         decoded!=null -> emptyList()
-         storedRegions!=null -> ContinuousFileText.restoreRegions(storedRegions)
-         else -> TimeAlignedAsr.continuousRegions(evidence,count)
-        }
+        val regions=if(decoded!=null)emptyList()else
+         ContinuousFileText.prepareRegions(record,count,continuousVadSegments,useSpeaker)
         continuousInputs.add(ContinuousFileText.Input(file,count,regions,preprocessing,decoded,
          record.getString("raw_audio_id"),record.getString("pcm_view_id")))
-        if(decoded==null&&storedRegions==null)record.put("continuous_asr_regions",ContinuousFileText.freezeRegions(regions))
+        if(decoded==null&&!record.has("continuous_asr_regions"))
+         record.put("continuous_asr_regions",ContinuousFileText.freezeRegions(regions))
        }catch(e:Exception){android.util.Log.e("HotwordTest","准备连续正文区间失败",e)}
       }else originalWholeText.add(record.getString("text"))
      }
@@ -1747,7 +1766,7 @@ class MainActivity:Activity(){
       tmp.listFiles()?.filter{it !in retained}?.forEach{it.delete()}
      }else if(!useVad){
       continuousResult=ContinuousFileText(null,model,hot,emptyList(),ContinuousFileText.originalText(originalWholeText))
-     }
+     }else continuousUnavailable=true
     }
    }catch(e:Throwable){message=if(e is InterruptedException)"已停止" else "导入失败：${e.message}";android.util.Log.e("HotwordTest","batch failed",e)}
    finally {
@@ -1807,7 +1826,11 @@ class MainActivity:Activity(){
     runOnUiThread{
      recognitionBusy=false
      if(destroyed)finishedContinuous?.releaseAudio()
-     else{continuousFileText=finishedContinuous;render()}
+     else{
+      continuousFileText=finishedContinuous
+      continuousFileTextUnavailable=continuousUnavailable
+      render()
+     }
     }
    }
   }.start()
