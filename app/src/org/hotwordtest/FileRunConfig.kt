@@ -81,9 +81,26 @@ internal class FileRunTrace(private val config: FileRunConfig) {
  val skipped=config.skipReasons()
  val fallback=JSONObject()
  val stageMs=JSONObject()
- var inputFormat:JSONObject?=null
+ private var inputFormat:JSONObject?=null
+ private var sourceTimeMapping:JSONObject?=null
+ private var rawAudioId:String?=null
+ private var pcmViewId:String?=null
+ private var sourceLocation:String?=null
+ private var pcmPreprocessingId:String?=null
 
  fun applied(name:String){applied.put(name,true);skipped.remove(name)}
+
+ fun decodedInput(decoded:WavReader.Decoded,location:String,viewIdentity:String){
+  inputFormat=JSONObject().put("sample_rate",decoded.inputRate).put("channels",decoded.channels)
+   .put("frames",decoded.inputFrames)
+  sourceTimeMapping=JSONObject().put("source_start_frame",0).put("pcm_start_sample",0)
+   .put("source_frames",decoded.inputFrames).put("pcm_samples",decoded.samples.size)
+   .put("source_frame_rate",decoded.inputRate).put("pcm_sample_rate",16000)
+  rawAudioId=decoded.rawAudioId
+  sourceLocation=location
+  pcmPreprocessingId=decoded.preprocessingId
+  pcmViewId=FileSourceIdentity.pcmViewId(viewIdentity,decoded.preprocessingId)
+ }
 
  fun finish(record:JSONObject,audioId:String?,reused:Boolean) {
   if(reused){
@@ -128,6 +145,9 @@ internal class FileRunTrace(private val config: FileRunConfig) {
   if(voiceStats.has("observe_process_ms"))stageMs.put("activity_and_voice",voiceStats.optDouble("observe_process_ms"))
   record.put("audio_id",audioId?:JSONObject.NULL).put("preprocessing_id",config.preprocessing.name)
    .put("input_format",inputFormat?:JSONObject.NULL)
+   .put("raw_audio_id",rawAudioId?:JSONObject.NULL).put("pcm_view_id",pcmViewId?:JSONObject.NULL)
+   .put("source_location",sourceLocation?:JSONObject.NULL).put("source_time_mapping",sourceTimeMapping?:JSONObject.NULL)
+   .put("pcm_preprocessing_id",pcmPreprocessingId?:JSONObject.NULL)
    .put("applied_features",applied).put("skip_reasons",skipped).put("fallback_reasons",fallback)
    .put("activity_stats",activityStats).put("token_stats",record.optJSONObject("token_timing")?:JSONObject.NULL)
    .put("voice_stats",voiceStats).put("stage_ms",stageMs)

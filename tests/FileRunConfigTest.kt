@@ -31,5 +31,20 @@ fun main() {
     check(record.getJSONObject("activity_stats").getInt("pending_text_rows") == 1)
     check(!record.getJSONObject("applied_features").has("continuous_tokens"))
     check(record.getJSONObject("fallback_reasons").getString("continuous_tokens") == "projection_unavailable")
+
+    val rawId = WavReader.RAW_AUDIO_ID_PREFIX + "0".repeat(64)
+    val audio = WavReader.Decoded(FloatArray(1600), 48000, 2, 4800, true, rawId)
+    val location = FileSourceIdentity.zipEntry("content://fixtures.wav.zip", 2, "帧.wav")
+    val source = FileSourceIdentity.recording(location, audio.samples, rawId)
+    val provenance = JSONObject()
+    FileRunTrace(probe).apply {
+        decodedInput(audio, location, source)
+        finish(provenance, FileSourceIdentity.diagnosticId(source), reused = false)
+    }
+    check(provenance.getString("raw_audio_id") == rawId && provenance.getString("source_location") == location)
+    check(provenance.getString("pcm_view_id") == provenance.getString("audio_id") + ":antialias-fir-v1")
+    val mapping = provenance.getJSONObject("source_time_mapping")
+    check(mapping.getInt("source_frames") == 4800 && mapping.getInt("pcm_samples") == 1600)
+    check(mapping.getInt("source_frame_rate") == 48000 && mapping.getInt("pcm_sample_rate") == 16000)
     println("PASS file run configuration and actual-path diagnostics")
 }

@@ -51,6 +51,7 @@ class MainActivity:Activity(){
  private var readingDraft=false
  @Volatile private var polishRunning=false
  @Volatile private var recognitionBusy=false
+ @Volatile private var deferredReplayStop:AtomicBoolean?=null
  @Volatile private var reviewRows:List<TranscriptReview.Row> = emptyList()
  private var polishWorker:Thread?=null
  private var learningRun:VoiceLearningRun?=null
@@ -545,6 +546,22 @@ class MainActivity:Activity(){
   if(liveTranscriptCheckpoint().isFile&&!active.get()&&!startRequested){
    recognition.addView(button("恢复上次录音的正文"){restoreLiveTranscript()})
   }
+  val replayStop=deferredReplayStop
+  if(replayStop!=null){
+   recognition.addView(button("停止补分人"){replayStop.set(true)})
+  }else if(idleForReview()){
+   if(LiveDeferredRecovery.hasTask(liveDeferredCheckpoint())){
+    recognition.addView(button("补分人已保存的录音"){restoreLiveSpeakers()})
+    recognition.addView(button("删除补分人缓存"){confirmDiscardLiveRecovery()})
+   }else{
+    recognition.addView(AppleSwitch().apply{
+     text="保留下一次录音用于补分人";textSize=15f;setTextColor(Color.BLACK);styleSwitch(this)
+     isChecked=prefs.getBoolean("live_deferred_recovery_once",false)
+     setOnCheckedChangeListener{_,value->prefs.edit().putBoolean("live_deferred_recovery_once",value).apply()}
+    })
+    recognition.addView(text("需要开启VAD和实时分人。原音只保存在本机，最多120MiB，可随时删除。",12,Color.DKGRAY))
+   }
+  }
   if(fileTranscriptCheckpoint().isFile){
    recognition.addView(button("恢复最近未完成导入的正文"){restoreFileTranscript()})
    if(runCatching{FileTranscriptJournal.hasBatchCheckpoint(fileTranscriptCheckpoint())}.getOrDefault(false)){
@@ -638,7 +655,8 @@ class MainActivity:Activity(){
   val activityMs:Double,val startedAt:Long
  )
  private data class LiveTurnSlot(val record:org.json.JSONObject,var rows:org.json.JSONArray,var resolved:Boolean=false)
- private data class PendingLiveTurns(val slot:LiveTurnSlot,val result:java.util.concurrent.Future<PreparedLiveTurns>)
+ private data class PendingLiveTurns(val slot:LiveTurnSlot,val result:java.util.concurrent.Future<PreparedLiveTurns>,
+                                     val observed:AtomicBoolean)
 
  private fun describeSpeakerTurns(out:LiveSpeakerTurnSegmenter.Outcome):org.json.JSONArray {
   val rows=org.json.JSONArray()
@@ -672,6 +690,41 @@ class MainActivity:Activity(){
   }
   flush()
   return output
+ }
+ private fun applyDeferredLabels(slots:List<LiveTurnSlot>,speaker:LiveSpeakerLabeler?,source:String,
+                                 labels:Map<Int,LiveDeferredSpeakerReplay.Label>,
+                                 applied:(LiveTurnSlot)->Unit):Int{
+  if(labels.isEmpty())return 0
+  val previous=liveTurnRows(slots,speaker,source,reconcile=true)
+  val previousRows=(0 until previous.length()).map{previous.getJSONObject(it)}
+  val hasPreviousIdentities=previousRows.any{!it.isNull("stable_speaker_id")}
+  val anchors=slots.mapNotNull{slot->
+   if(!slot.resolved)return@mapNotNull null
+   val fresh=labels[slot.record.getInt("index")]?:return@mapNotNull null
+   val start=maxOf(slot.record.getLong("start_sample"),slot.record.getLong("vad_start_sample"))
+   val end=minOf(slot.record.getLong("end_sample"),slot.record.getLong("vad_end_sample"))
+   val oldRow=previousRows.singleOrNull{it.getLong("start_sample")<=start&&it.getLong("end_sample")>=end}
+    ?:return@mapNotNull null
+   val old=LiveDeferredSpeakerReplay.verifiedLabel(oldRow,start,end)?:return@mapNotNull null
+   fresh to old
+  }
+  val aliases=LiveDeferredSpeakerReplay.concordantLabels(anchors)
+  var recovered=0
+  for(slot in slots){
+   if(slot.record.optString("deferred_state") !in setOf("deferred_before_observe","analyzed_not_applied")||
+    slot.rows.length()!=1)continue
+   val row=slot.rows.getJSONObject(0)
+   if(!row.isNull("stable_speaker_id")||row.optString("speaker_display")!="说话人未识别"||
+    row.getString("text")!=slot.record.getString("original_vad_text"))continue
+   val fresh=labels[slot.record.getInt("index")]?:continue
+   val label=if(!hasPreviousIdentities||fresh.key.startsWith("profile:"))fresh else aliases[fresh.key]?:continue
+   row.put("speaker_display",label.text).put("stable_speaker_id",label.key).put("learning_allowed",false)
+    .put("speaker_status","deferred_raw_audio_replay")
+   slot.record.put("display_status","original_vad_transcript_recovered_speaker")
+   applied(slot)
+   recovered++
+  }
+  return recovered
  }
  private fun showWords(){
   val custom=card();val toggle=AppleSwitch().apply{text="自定义热词";textSize=17f;setTextColor(Color.BLACK);setTypeface(null,Typeface.BOLD);styleSwitch(this);isChecked=prefs.getBoolean("customEnabled",false);setOnCheckedChangeListener{_,checked->prefs.edit().putBoolean("customEnabled",checked).apply();invalidate()}};custom.addView(toggle,LinearLayout.LayoutParams(-1,dp(48)))
@@ -914,7 +967,7 @@ class MainActivity:Activity(){
  @Deprecated("Android legacy back callback")
  override fun onBackPressed(){handleAppBack()}
  private fun stop(){startRequested=false;if(diarizationRunning){setStatus("正在结束，等待当前处理完成…");return};active.set(false);setStatus("正在结束并刷新尾句…")}
- override fun onStop(){ramMonitor?.shutdownNow();ramMonitor=null;super.onStop();voiceEnrollment.cancel();learningEvaluation.cancel();VoiceLearningCorrectionsUi.cancel();if(active.get() || startRequested)stop()}
+ override fun onStop(){ramMonitor?.shutdownNow();ramMonitor=null;super.onStop();voiceEnrollment.cancel();learningEvaluation.cancel();VoiceLearningCorrectionsUi.cancel();deferredReplayStop?.set(true);if(active.get() || startRequested)stop()}
  override fun onDestroy(){updateUi.close();voiceEnrollment.cancel();learningEvaluation.cancel();VoiceLearningCorrectionsUi.cancel();learningRun?.cancel();destroyed=true;clearContinuousFileText();polishWorker?.interrupt();active.set(false);startRequested=false;super.onDestroy()}
  private fun ensureModels():File{val dir=File(filesDir,"model-1920");dir.mkdirs();for(n in listOf("encoder-1920ms.onnx","decoder-1920ms.onnx","joiner-1920ms.onnx","tokens.txt","bpe.vocab")){val file=File(dir,n);if(!file.exists()||file.length()==0L){val tmp=File(dir,"$n.tmp");assets.open("models/1920/$n").use{input->tmp.outputStream().use{input.copyTo(it)}};check(tmp.renameTo(file)){"模型文件准备失败"}}};return dir}
  private fun words():List<Pair<String,Float>>{val out=linkedMapOf<String,Float>();val selected=prefs.getStringSet("selected",emptySet())!!;fun add(w:String,score:Float){if(w.isNotEmpty())out[w]=maxOf(out[w]?:0f,score)};groups.forEach{(k,v)->if(k in selected){val score=listOf(1f,2f,3f,4f)[prefs.getInt("weight_"+k,0).coerceIn(0,3)];v.split(',').forEach{add(it.trim(),score)}}};if(prefs.getBoolean("customEnabled",false)){val score=listOf(1f,2f,3f,4f)[prefs.getInt("weight_custom",0).coerceIn(0,3)];prefs.getString("custom","")!!.lines().map{it.trim()}.forEach{add(it,score)}};return out.map{it.key to it.value}}
@@ -1156,6 +1209,67 @@ class MainActivity:Activity(){
 
  private fun fileTranscriptCheckpoint()=File(noBackupFilesDir,"file-transcript.checkpoint")
  private fun liveTranscriptCheckpoint()=File(noBackupFilesDir,"live-transcript.checkpoint")
+ private fun liveDeferredCheckpoint()=File(noBackupFilesDir,"live-speaker-recovery")
+
+ private fun confirmDiscardLiveRecovery(){
+  if(!idleForReview())return
+  android.app.AlertDialog.Builder(this).setTitle("删除补分人缓存")
+   .setMessage("删除为补分人保存的原音和任务记录，已保存的转写结果仍可查看。")
+   .setNegativeButton("取消",null).setPositiveButton("删除"){_,_->
+    if(!idleForReview())return@setPositiveButton
+    setStatus(if(LiveDeferredRecovery.discard(liveDeferredCheckpoint()))"已删除补分人缓存" else "缓存未删除，可稍后再试")
+    render()
+   }.show()
+ }
+
+ private fun restoreLiveSpeakers(){
+  if(!idleForReview())return
+  val stop=AtomicBoolean(false)
+  deferredReplayStop=stop
+  recognitionBusy=true
+  setStatus("正在用本机原音补分人…")
+  render()
+  Thread{
+   val path=liveDeferredCheckpoint()
+   val snapshot=LiveDeferredRecovery.read(path)
+   val budget=OptionalInferenceBudget(applicationContext)
+   val result=if(snapshot==null)null else try{
+    LiveDeferredSpeakerReplay.replay(applicationContext,path,snapshot){!destroyed&&!stop.get()&&budget.allowsExtraWork()}
+   }catch(e:Exception){
+    android.util.Log.e("HotwordTest","补分人失败",e);null
+   }
+   runOnUiThread{
+    deferredReplayStop=null
+    recognitionBusy=false
+    if(destroyed)return@runOnUiThread
+    val entries=snapshot?.entries?.filter{it.segment.text.isNotBlank()}.orEmpty()
+    if(entries.isEmpty()||snapshot==null){
+     setStatus("没有可补分人的已提交正文")
+     render()
+     return@runOnUiThread
+    }
+    val labels=if(stop.get())emptyMap() else result?.labels.orEmpty()
+    beginRecognition("恢复的手机录音",collectLearning=false)
+    recognitionBusy=false
+    reviewRows=entries.map{entry->
+     val segment=entry.segment
+     val label=labels[segment.index]?.text?:"说话人未识别"
+     val prefix=SpeakerTranscript.line(segment.start*1000/16000,segment.end*1000/16000,label,"§").removeSuffix("§")
+     TranscriptReview.Row("",prefix,segment.text)
+    }
+    transcript=TranscriptReview.render(reviewRows)
+    polishText="可以对已恢复的正文勘误。"
+    val count=labels.size
+    val savedSeconds=snapshot.durableSamples/16000
+    status=when{
+     stop.get()->"已停止补分人，保留原文与缓存"
+     count>0->"已补分人${count}段 · 可用原音${savedSeconds}秒"
+     else->"已恢复正文，人物待定 · 可用原音${savedSeconds}秒"
+    }
+    render()
+   }
+  }.start()
+ }
 
  private fun restoreLiveTranscript(){
   if(!idleForReview())return
@@ -1346,18 +1460,21 @@ class MainActivity:Activity(){
        saved
       }else{
       val decodeStarted=System.nanoTime()
-      val decoded=file.inputStream().use{WavReader.readWithFormat(it,preprocessing)}
+      val decoded=file.inputStream().use{WavReader.readWithFormat(it,preprocessing){!startRequested}}
       val samples=decoded.samples
       trace.stageMs.put("wav_decode",elapsedMs(decodeStarted))
-      trace.inputFormat=org.json.JSONObject().put("sample_rate",decoded.inputRate).put("channels",decoded.channels)
       if(decoded.antialiasApplied)trace.applied("wav_antialias")
       else if(config.requested.wavAntialias)trace.skipped.put("wav_antialias","already_16k_mono")
       sampleCount=samples.size
       nextStart+=samples.size
       if(!startRequested)throw InterruptedException("已停止")
       val location=if(zipOrdinal!=null)FileSourceIdentity.zipEntry(uri.toString(),zipOrdinal,label) else FileSourceIdentity.singleFile(uri.toString())
-      val sourceIdentity=if(useSpeaker&&(!probe||config.reviewEnabled))FileSourceIdentity.recording(location,samples){!startRequested} else location
-      audioId=FileSourceIdentity.diagnosticId(sourceIdentity)
+      val identityStarted=System.nanoTime()
+      val viewIdentity=FileSourceIdentity.recording(location,samples,decoded.rawAudioId){!startRequested}
+      trace.stageMs.put("pcm_view_identity",elapsedMs(identityStarted))
+      trace.decodedInput(decoded,location,viewIdentity)
+      val sourceIdentity=if(useSpeaker&&(!probe||config.reviewEnabled))viewIdentity else location
+      audioId=FileSourceIdentity.diagnosticId(viewIdentity)
       if(useTurns){
        if(reviewLongActivity||reviewWindowSeams)reviewReferences=ShortAnswerDisplayReview.ReferenceCache(speakerKey,sourceIdentity)
        fun reviewTurns(activity:org.json.JSONObject,turns:org.json.JSONArray):org.json.JSONArray {
@@ -1617,8 +1734,11 @@ class MainActivity:Activity(){
  }
  private fun start(){if(!idleForReview())return;val useVad=prefs.getBoolean("file_vad",true);val speakerEnabled=useVad&&prefs.getBoolean("speaker_enabled",true);val speakerKey=selectedSpeakerModel();val vadKey=selectedVadModel();val threshold=speakerThreshold();val decisionConfig=speakerDecisionConfig();val turnMode=useVad&&speakerEnabled&&prefs.getBoolean("live_speaker_turns",true);if(useVad && vadKey==VadModelFactory.FSMN){setStatus("FSMN仅支持60秒以内的离线文件，请切换Silero或TEN后录音");Toast.makeText(this,"FSMN不支持实时录音",Toast.LENGTH_LONG).show();return};beginRecognition("手机麦克风");startRequested=true;status="正在准备模型…";transcript="";render();val terms=words()
   val liveSource=learningLiveSource
+  val recoveryRequested=turnMode&&prefs.getBoolean("live_deferred_recovery_once",false)
+  if(recoveryRequested)prefs.edit().remove("live_deferred_recovery_once").apply()
   Thread{var recorder:AudioRecord?=null;var engine:OnlineRecognizer?=null;var stream:OnlineStream?=null;var liveSpeaker:LiveSpeakerLabeler?=null;var liveSpeakerError:String?=null;var turnSplitter:LiveSpeakerTurnSegmenter?=null;var captureThread:Thread?=null;var speakerWorker:java.util.concurrent.ExecutorService?=null
    var liveJournal:LiveTranscriptJournal?=null
+   var deferredCache:LiveDeferredRecovery?=null
    var checkpointFailed=false
    try{val dir=ensureModels();if(!startRequested)return@Thread;val h=if(terms.isNotEmpty())hotwordString(terms) else null
     setStatus(if(h==null)"正在加载模型（无热词）…" else "正在加载模型和${terms.size}个热词…")
@@ -1656,17 +1776,25 @@ class MainActivity:Activity(){
      val runs=File(getExternalFilesDir(null),"runs");runs.mkdirs()
      val name="live-${System.currentTimeMillis()}"
      val shown=TranscriptPresentation.render(body)
-     fun write(path:File,content:String){
-      if(!durable){path.writeText(content);return}
-      path.outputStream().use{file->
-       val writer=file.writer(Charsets.UTF_8)
-       writer.write(content)
-       writer.flush()
-       file.fd.sync()
+     val result=File(runs,"$name.json")
+     val resultText=payload.put("transcript_text",shown).toString()
+     if(durable){
+      val temporary=File.createTempFile("$name-",".tmp",runs)
+      try{
+       temporary.outputStream().use{file->
+        val writer=file.writer(Charsets.UTF_8)
+        writer.write(resultText);writer.flush();file.fd.sync()
+       }
+       java.nio.file.Files.move(temporary.toPath(),result.toPath(),
+        java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+      }finally{temporary.delete()}
+      try{File(runs,"$name.txt").writeText(shown)}catch(e:Exception){
+       android.util.Log.w("HotwordTest","文本导出失败，请从已保存的录音结果重新导出",e)
       }
+     }else{
+      result.writeText(resultText)
+      File(runs,"$name.txt").writeText(shown)
      }
-     write(File(runs,"$name.json"),payload.put("transcript_text",shown).toString())
-     write(File(runs,"$name.txt"),shown)
     }
     captureThread=reader;reader.start();var previous=""
     if(useVad){
@@ -1693,15 +1821,30 @@ class MainActivity:Activity(){
      var lastLiveUpdate=0L
      var turnDisplayDirty=false
 
+     val liveConfig=org.json.JSONObject().put("sample_rate",16000).put("asr_model","x-asr-1920ms")
+      .put("vad_model",vadKey).put("speaker_enabled",speakerEnabled).put("speaker_model",speakerKey)
+      .put("speaker_turns",turnMode).put("speaker_decision",speakerDecisionJson(decisionConfig))
+      .put("hotwords",h?:org.json.JSONObject.NULL).toString()
      try{
-      val config=org.json.JSONObject().put("sample_rate",16000).put("asr_model","x-asr-1920ms")
-       .put("vad_model",vadKey).put("speaker_enabled",speakerEnabled).put("speaker_model",speakerKey)
-       .put("speaker_turns",turnMode).put("speaker_decision",speakerDecisionJson(decisionConfig))
-       .put("hotwords",h?:org.json.JSONObject.NULL)
-      liveJournal=LiveTranscriptJournal.begin(liveTranscriptCheckpoint(),liveSource,config.toString())
+      liveJournal=LiveTranscriptJournal.begin(liveTranscriptCheckpoint(),liveSource,liveConfig)
      }catch(e:Exception){
       checkpointFailed=true
       android.util.Log.e("HotwordTest","录音正文恢复记录初始化失败",e)
+     }
+     if(recoveryRequested)try{
+      // The replay needs the acoustic configuration, never the enrolled learner or hotwords.
+      deferredCache=LiveDeferredRecovery.begin(liveDeferredCheckpoint(),liveSource,
+       org.json.JSONObject(liveConfig).apply{remove("hotwords")}.toString())
+     }catch(e:Exception){
+      android.util.Log.w("HotwordTest","无法建立补分人原音缓存，继续录音",e)
+     }
+     val cache=deferredCache
+
+     fun recoveryPhase(slot:LiveTurnSlot,phase:LiveDeferredRecovery.Stage,persist:Boolean=true){
+      slot.record.put("deferred_state",phase.name.lowercase(java.util.Locale.ROOT))
+      if(persist&&slot.record.optBoolean("recovery_durable_text")){
+       if(cache?.setStage(slot.record.getInt("index"),phase)!=true)slot.record.put("recovery_phase_not_durable",true)
+      }
      }
 
      fun refreshLiveTurns(){
@@ -1722,6 +1865,8 @@ class MainActivity:Activity(){
        pending.removeFirst()
        try{
         val prepared=task.result.get()
+        recoveryPhase(task.slot,if(task.observed.get())LiveDeferredRecovery.Stage.ANALYZED_NOT_APPLIED
+         else LiveDeferredRecovery.Stage.DEFERRED_BEFORE_OBSERVE,persist=false)
         val turns=prepared.outcome.turns
         val original=task.slot.record.getString("original_vad_text")
         if(!wait && queue.size>=200){
@@ -1744,6 +1889,7 @@ class MainActivity:Activity(){
            LiveTextAlignment.Result.Fallback.CONTENT_MISMATCH->splitTextMismatchCount++
           }
           keepOriginal(task.slot,alignment.status)
+          recoveryPhase(task.slot,LiveDeferredRecovery.Stage.ALIGNMENT_FAILED)
           continue
          }
         }
@@ -1756,6 +1902,8 @@ class MainActivity:Activity(){
          .put("display_status","speaker_turns")
          .put("context_start_sample",prepared.outcome.contextStart).put("context_end_sample",prepared.outcome.contextEnd)
          .put("diarization_ms",prepared.activityMs).put("speaker_turns_total_ms",(System.nanoTime()-prepared.startedAt)/1000000.0)
+        recoveryPhase(task.slot,if(task.observed.get())LiveDeferredRecovery.Stage.RESOLVED
+         else LiveDeferredRecovery.Stage.DEFERRED_BEFORE_OBSERVE)
         turnDisplayDirty=true
         // Only completed speaker rows and their own raw candidates may reach learning.
         try{learner?.collectPrioritized(rows,prepared.pure,prepared.unresolved,liveSource,"")}
@@ -1764,6 +1912,7 @@ class MainActivity:Activity(){
        catch(e:Exception){
         splitErrorCount++
         keepOriginal(task.slot,"speaker_turn_split_failed")
+        recoveryPhase(task.slot,if(task.observed.get())LiveDeferredRecovery.Stage.ANALYZED_NOT_APPLIED else LiveDeferredRecovery.Stage.FAILED)
         android.util.Log.e("HotwordTest","实时分人失败，保留原转写",e)
        }
       }
@@ -1795,33 +1944,52 @@ class MainActivity:Activity(){
        val slot=LiveTurnSlot(record,originalRows)
        turnSlots.add(slot)
        record.put("original_vad_text",t).put("speaker_turns",originalRows)
+       val durableText=if(cache==null)false else try{
+        cache.append(LiveDeferredRecovery.Segment(seg.index,seg.startSample,seg.endSample,seg.vadStartSample,
+         seg.vadEndSample,seg.contextStartSample,seg.contextStartSample+seg.contextAudio.size,t))
+       }catch(e:Exception){
+        android.util.Log.w("HotwordTest","补分人任务记录写入失败",e);false
+       }
+       record.put("recovery_durable_text",durableText)
+        .put("recovery_context_start_sample",seg.contextStartSample)
+        .put("recovery_context_end_sample",seg.contextStartSample+seg.contextAudio.size)
+       recoveryPhase(slot,LiveDeferredRecovery.Stage.CAPTURED,persist=false)
        when{
         t.isBlank()->keepOriginal(slot,"empty_asr")
         splitter==null || worker==null->{
          splitErrorCount++
          keepOriginal(slot,"speaker_turn_split_unavailable")
+         recoveryPhase(slot,LiveDeferredRecovery.Stage.DEFERRED_BEFORE_OBSERVE)
         }
         pending.size>=2 || queue.size>=200->{
          splitBacklogCount++
          keepOriginal(slot,"speaker_turn_skipped_backlog")
+         recoveryPhase(slot,LiveDeferredRecovery.Stage.DEFERRED_BEFORE_OBSERVE)
         }
         !inferenceBudget.allowsExtraWork()->{
          splitThermalCount++
          keepOriginal(slot,"speaker_turn_skipped_thermal")
+         recoveryPhase(slot,LiveDeferredRecovery.Stage.DEFERRED_BEFORE_OBSERVE)
         }
         else->{
          keepOriginal(slot,"speaker_turn_pending")
+         recoveryPhase(slot,LiveDeferredRecovery.Stage.QUEUED)
+         val observed=AtomicBoolean(false)
          val task=worker.submit(java.util.concurrent.Callable{
           val started=System.nanoTime()
           val raw=splitter.split(seg,source=liveSource)
           val pure=speaker?.observe(seg.contextAudio,liveSource,seg.contextStartSample,raw.evidence).orEmpty()
+          if(speaker!=null){
+           observed.set(true)
+           if(durableText)cache?.setStage(seg.index,LiveDeferredRecovery.Stage.ANALYZED_NOT_APPLIED)
+          }
           val unresolved=speaker?.takeUnresolvedLearningCandidates(liveSource).orEmpty()
           val split=if(speaker!=null)splitter.split(seg,raw.evidence,liveSource,speaker.activityEvidence(liveSource)) else raw
           val rows=describeSpeakerTurns(split)
           PreparedLiveTurns(split,speaker?.resolve(rows,liveSource)?:rows,pure,unresolved,
            if(speaker!=null)raw.inferenceMs+split.inferenceMs else raw.inferenceMs,started)
          })
-         pending.addLast(PendingLiveTurns(slot,task))
+         pending.addLast(PendingLiveTurns(slot,task,observed))
         }
        }
        turnDisplayDirty=turnDisplayDirty||t.isNotBlank()
@@ -1869,6 +2037,7 @@ class MainActivity:Activity(){
       setStatus(if(liveSpeakerError!=null)"声纹不可用，继续转写；语音停顿后提交片段" else "VAD已开启：讲话时预览，停顿后提交片段")
       while(reader.isAlive||queue.isNotEmpty()){
        queue.poll(100,java.util.concurrent.TimeUnit.MILLISECONDS)?.let{samples->
+        cache?.offerPcm(segmenter.inputSamples(),samples)
         segmenter.accept(samples)
         if(startRequested&&queue.size<8&&!previewFailed&&inferenceBudget.allowsExtraWork()){
          try{primary.preview(segmenter.previewPrefix(),segmenter::copyRetainedAudio)}catch(e:Exception){
@@ -1892,6 +2061,7 @@ class MainActivity:Activity(){
        task.result.cancel(true)
        splitBacklogCount++
        keepOriginal(task.slot,"speaker_turn_cancelled")
+       recoveryPhase(task.slot,if(task.observed.get())LiveDeferredRecovery.Stage.ANALYZED_NOT_APPLIED else LiveDeferredRecovery.Stage.DEFERRED_BEFORE_OBSERVE)
       }
       pending.clear()
      }
@@ -1899,6 +2069,26 @@ class MainActivity:Activity(){
       setStatus("录音已结束，正在完成分人…")
       drainSpeakerWork(wait=true)
      }
+     cache?.finishAudio()
+     val recoverySnapshot=cache?.snapshot()
+     val recoveredCount=if(!destroyed&&recoverySnapshot!=null&&inferenceBudget.allowsExtraWork()&&turnSlots.any{
+       it.record.optString("deferred_state") in setOf("deferred_before_observe","analyzed_not_applied")
+      }){
+      setStatus("录音已结束，正在补分人…")
+      val stop=AtomicBoolean(false)
+      deferredReplayStop=stop
+      runOnUiThread{if(!destroyed)render()}
+      try{
+       val replay=LiveDeferredSpeakerReplay.replay(applicationContext,liveDeferredCheckpoint(),recoverySnapshot){
+        !destroyed&&!stop.get()&&inferenceBudget.allowsExtraWork()
+       }
+       if(destroyed||stop.get())0 else{
+        applyDeferredLabels(turnSlots,speaker,liveSource,replay.labels){slot->recoveryPhase(slot,LiveDeferredRecovery.Stage.RESOLVED)}
+       }
+      }catch(e:Exception){
+       android.util.Log.w("HotwordTest","实时录音补分人失败，保留原文和待定",e);0
+      }finally{deferredReplayStop=null}
+     }else 0
      val displayedTurns=if(turnMode)liveTurnRows(turnSlots,speaker,liveSource,reconcile=true) else null
      val finalText=displayedTurns?.let(SpeakerTranscript::live)?:finished.toString().trimEnd('\n')
      setResult(finalText)
@@ -1909,6 +2099,12 @@ class MainActivity:Activity(){
       .put("status",when{overflow.get()->"queue_overflow";audioError!=null->"capture_error";else->"completed"})
       .put("capture_error",audioError?:org.json.JSONObject.NULL).put("mode","live_vad_segments")
       .put("live_source",liveSource).put("transcript_checkpoint_interrupted",checkpointFailed)
+      .put("deferred_recovery",org.json.JSONObject().put("requested",recoveryRequested)
+       .put("cache_available",recoverySnapshot!=null).put("durable_pcm_samples",recoverySnapshot?.durableSamples?:0)
+       .put("pcm_complete",recoverySnapshot?.audioComplete==true&&recoverySnapshot.durableSamples==observed&&!overflow.get()&&audioError==null)
+       .put("unavailable_pcm_from_sample",recoverySnapshot?.durableSamples?.takeIf{it<observed}?:org.json.JSONObject.NULL)
+       .put("last_durable_text_sample",recoverySnapshot?.entries?.lastOrNull()?.segment?.end?:0)
+       .put("applied_labels",recoveredCount))
       .put("speaker_split_backlog_skipped",splitBacklogCount).put("speaker_split_failures",splitErrorCount)
        .put("speaker_split_thermal_skipped",splitThermalCount)
       .put("speaker_split_empty_asr",splitEmptyCount).put("speaker_split_text_mismatches",splitTextMismatchCount)
@@ -1943,6 +2139,11 @@ class MainActivity:Activity(){
      if(overflow.get())details.add("音频采集缓冲区已满，录音提前结束")
      if(audioError!=null)details.add(audioError)
      if(checkpointFailed)details.add("正文恢复记录中断")
+     if(recoveryRequested&&recoverySnapshot==null)details.add("补分人缓存不可用")
+     if(recoverySnapshot!=null&&recoverySnapshot.durableSamples<observed){
+      details.add("可补分人的原音保存至${recoverySnapshot.durableSamples/16000}秒")
+     }
+     if(recoveredCount>0)details.add("已补分人${recoveredCount}段")
      val fallbackCount=splitBacklogCount+splitErrorCount+splitEmptyCount+splitTextMismatchCount+splitThermalCount
      if(fallbackCount>0)details.add("保留"+fallbackCount+"段原转写，人物待定")
      if(splitTextMismatchCount>0)details.add("${splitTextMismatchCount}段分人文字未对齐")
@@ -1995,6 +2196,7 @@ class MainActivity:Activity(){
     while(captureThread?.isAlive==true){
      try{captureThread.join()}catch(_:InterruptedException){interrupted=true}
     }
+    deferredCache?.close()
     speakerWorker?.let{worker->
      while(!worker.isTerminated){
       try{worker.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)}catch(_:InterruptedException){interrupted=true}

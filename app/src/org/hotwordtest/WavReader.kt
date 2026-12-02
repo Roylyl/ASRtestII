@@ -4,23 +4,51 @@ import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
 
 /** Reads PCM WAV without closing the caller's stream. No more than 50 MiB of WAV is consumed. */
 object WavReader {
     private const val MAX_BYTES = 50L * 1024 * 1024
     private const val TARGET_RATE = 16000
+    internal const val RAW_AUDIO_ID_PREFIX = "pcm16le-original-v1:"
 
     enum class Preprocessing { LEGACY, ANTI_ALIAS }
-    internal data class Decoded(val samples: FloatArray, val inputRate: Int, val channels: Int, val antialiasApplied: Boolean)
+    internal data class Decoded(
+        val samples: FloatArray,
+        val inputRate: Int,
+        val channels: Int,
+        val inputFrames: Long,
+        val antialiasApplied: Boolean,
+        val rawAudioId: String?
+    ) {
+        val preprocessingId: String get() = if (antialiasApplied) "antialias-fir-v1" else "legacy-linear-v1"
+    }
 
     /** The existing entry point remains bit-exact for saved inputs and voice-learning workflows. */
     fun read16k(input: InputStream): FloatArray = read16k(input, Preprocessing.LEGACY)
 
-    fun read16k(input: InputStream, preprocessing: Preprocessing): FloatArray = readWithFormat(input, preprocessing).samples
+    fun read16k(input: InputStream, preprocessing: Preprocessing): FloatArray =
+        decode(input, preprocessing, trackRawAudio = false) { false }.samples
 
-    internal fun readWithFormat(input: InputStream, preprocessing: Preprocessing): Decoded {
+    internal fun readWithFormat(input: InputStream, preprocessing: Preprocessing): Decoded =
+        readWithFormat(input, preprocessing) { false }
+
+    internal fun readWithFormat(input: InputStream, preprocessing: Preprocessing, cancelled: () -> Boolean): Decoded =
+        decode(input, preprocessing, trackRawAudio = true, cancelled)
+
+    private fun decode(
+        input: InputStream,
+        preprocessing: Preprocessing,
+        trackRawAudio: Boolean,
+        cancelled: () -> Boolean
+    ): Decoded {
         val source = BufferedInputStream(input, 32768)
         var consumed = 0L
+        fun checkActive() {
+            if (cancelled()) throw InterruptedException("已停止")
+        }
         fun byte(): Int {
             if (consumed >= MAX_BYTES) throw IOException("WAV文件超过50MiB限制")
             val b = source.read()
@@ -36,11 +64,13 @@ object WavReader {
             if (n > MAX_BYTES - consumed) throw IOException("WAV文件超过50MiB限制")
             val buf = ByteArray(8192)
             while (n > 0) {
+                checkActive()
                 val read = source.read(buf, 0, minOf(n, buf.size.toLong()).toInt())
                 if (read < 0) throw EOFException("WAV数据块不完整")
                 if (read == 0) { byte(); n-- } else { consumed += read; n -= read }
             }
         }
+        checkActive()
         require(tag() == "RIFF") { "不是RIFF格式的WAV文件" }
         val riffSize = u32()
         require(riffSize >= 4) { "WAV的RIFF长度无效" }
@@ -51,7 +81,9 @@ object WavReader {
         var channels = 0
         var blockAlign = 0
         var result: Decoded? = null
+        var rawDigest: RawDigest? = null
         while (consumed < riffEnd) {
+            checkActive()
             // Some PCM recordings overstate RIFF size. Only accept real EOF at
             // a fully parsed chunk boundary after a complete nonempty data chunk.
             // Remaining bytes must still form complete chunks and padding.
@@ -89,15 +121,22 @@ object WavReader {
                 val outputCount = (frames * TARGET_RATE / sampleRate).toInt()
                 require(outputCount > 0) { "WAV音频太短" }
                 val antialiasApplied = preprocessing == Preprocessing.ANTI_ALIAS && (sampleRate != TARGET_RATE || channels == 2)
+                val digest = if (trackRawAudio) RawDigest(sampleRate, channels, frames) else null
+                rawDigest = digest
+                fun pcm16(): Short {
+                    val sample = u16()
+                    if (digest?.add(sample) == true) checkActive()
+                    return sample.toShort()
+                }
                 val samples = if (antialiasApplied) {
-                    WavPreprocessing.read(frames.toInt(), sampleRate, channels, outputCount) { u16().toShort() }
+                    WavPreprocessing.read(frames.toInt(), sampleRate, channels, outputCount, ::pcm16)
                 } else {
                     val output = FloatArray(outputCount)
                     var outputIndex = 0
                     var previous = 0f
                     for (index in 0 until frames.toInt()) {
                         var sum = 0f
-                        repeat(channels) { sum += u16().toShort().toInt() / 32768f }
+                        repeat(channels) { sum += pcm16().toInt() / 32768f }
                         val current = sum / channels
                         if (index == 0) {
                             output[outputIndex++] = current
@@ -112,12 +151,48 @@ object WavReader {
                     while (outputIndex < outputCount) output[outputIndex++] = previous
                     output
                 }
-                result = Decoded(samples, sampleRate, channels, antialiasApplied)
+                result = Decoded(samples, sampleRate, channels, frames, antialiasApplied, null)
             } else {
                 skip(length)
             }
             if ((length and 1L) != 0L) skip(1)
         }
-        return result ?: throw IllegalArgumentException("WAV缺少音频数据块")
+        val audio = result ?: throw IllegalArgumentException("WAV缺少音频数据块")
+        checkActive()
+        return rawDigest?.let { audio.copy(rawAudioId = it.id()) } ?: audio
+    }
+
+    /** Hash only the format and the exact interleaved PCM samples already being decoded. */
+    private class RawDigest(rate: Int, channels: Int, frames: Long) {
+        private val digest = MessageDigest.getInstance("SHA-256")
+        private val block = ByteArray(16384)
+        private var offset = 0
+
+        init {
+            digest.update(RAW_AUDIO_ID_PREFIX.toByteArray(Charsets.US_ASCII))
+            digest.update(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(rate).putInt(channels).putLong(frames).array())
+        }
+
+        fun add(sample: Int): Boolean {
+            block[offset++] = sample.toByte()
+            block[offset++] = (sample ushr 8).toByte()
+            if (offset != block.size) return false
+            digest.update(block)
+            offset = 0
+            return true
+        }
+
+        fun id(): String {
+            digest.update(block, 0, offset)
+            val hex = "0123456789abcdef"
+            return buildString {
+                append(RAW_AUDIO_ID_PREFIX)
+                for (value in digest.digest()) {
+                    val byte = value.toInt() and 255
+                    append(hex[byte ushr 4]).append(hex[byte and 15])
+                }
+            }
+        }
     }
 }

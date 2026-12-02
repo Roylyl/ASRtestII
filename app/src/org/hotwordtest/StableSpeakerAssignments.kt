@@ -2,12 +2,13 @@ package org.hotwordtest
 
 import android.content.Context
 import android.content.res.AssetManager
+import java.security.MessageDigest
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** One task-scoped registry shared by files and live fragments. Activity tracks remain window-local. */
 class StableSpeakerAssignments(
- assets:AssetManager,private val context:Context,private val modelKey:String,
+ private val assets:AssetManager,private val context:Context,private val modelKey:String,
  private val decisionConfig:SpeakerDecisionConfig=SpeakerDecisionConfig(),
  private val evidenceObserver:((FloatArray,JSONObject)->Unit)?=null
 ):AutoCloseable {
@@ -32,6 +33,24 @@ class StableSpeakerAssignments(
  private var unresolvedLearningSource:String?=null
  private var unresolvedLearning:List<SpeechEvidence.PureCandidate> = emptyList()
  private var closed=false
+ private var taskEmbeddingCache:Pair<String,TaskEmbeddingCache>?=null
+
+ /** Desktop verification only until the native task has a device baseline. */
+ @Synchronized internal fun enableTaskEmbeddingReuse(preprocessingId:String) {
+  check(!closed&&taskEmbeddingCache==null&&observedCandidates.isEmpty())
+  require(preprocessingId.isNotBlank())
+  val digest=MessageDigest.getInstance("SHA-256")
+  assets.open(SpeakerModels.asset(modelKey)).use{input->
+   val buffer=ByteArray(64*1024)
+   while(true){
+    val count=input.read(buffer)
+    if(count<0)break
+    digest.update(buffer,0,count)
+   }
+  }
+  val sha256=digest.digest().joinToString(""){(it.toInt() and 255).toString(16).padStart(2,'0')}
+  taskEmbeddingCache=preprocessingId to TaskEmbeddingCache(sha256)
+ }
 
  /** Review-only intervals from the last successful observation; consume immediately. */
  @Synchronized fun takeUnresolvedLearningCandidates(source:String):List<SpeechEvidence.PureCandidate> {
@@ -48,6 +67,9 @@ class StableSpeakerAssignments(
   require(samples.isNotEmpty()&&source.isNotBlank()&&startSample>=0)
   require(evidence==null || (evidence.source==source&&evidence.startSample==startSample&&evidence.sampleCount==samples.size))
   val startedNanos=System.nanoTime();var probeCalls=0;var boundaryProbeCalls=0;var tailProbeCalls=0;var embeddingReuses=0
+  var taskEmbeddingReuses=0
+  val taskCache=taskEmbeddingCache
+  val view=taskCache?.let{FileSourceIdentity.pcmViewId(source,it.first)}
   val debug=JSONArray();var dropped=0
   fun trace(row:JSONObject){if(debug.length()<2048)debug.put(row) else dropped++}
   val saved=tracker.snapshot()
@@ -72,7 +94,12 @@ class StableSpeakerAssignments(
      val cache=if(fromAnalyzer)analyzedEmbeddings else waveformEmbeddings
      val key=start to end
      cache[key]?.let{embeddingReuses++;return it}
-     val vector=tracker.embedding(read())?:return null
+     val vector=if(taskCache!=null&&view!=null){
+      val lookup=taskCache.second.feature(view,start,end,fromAnalyzer,read(),tracker::embedding)
+      if(lookup.reused){embeddingReuses++;taskEmbeddingReuses++}
+      lookup.vector
+     } else tracker.embedding(read())
+     if(vector==null)return null
      if(cache.size>=64)cache.remove(cache.keys.first())
      cache[key]=vector
      return vector
@@ -348,11 +375,12 @@ class StableSpeakerAssignments(
    diagnosticsDropped[source]=(diagnosticsDropped[source]?:0)+dropped
    refinementMetrics[source]=JSONObject().put("speaker_probe_calls",probeCalls).put("boundary_probe_calls",boundaryProbeCalls).put("tail_probe_calls",tailProbeCalls)
     .put("embedding_reuses",embeddingReuses)
+    .also{if(taskCache!=null)it.put("task_embedding_reuses",taskEmbeddingReuses)}
      .put("observe_process_ms",(System.nanoTime()-startedNanos)/1000000.0).put("timing_scope","activity_analysis_quality_and_identity_windows")
    events.forEach{(vector,row)->runCatching{evidenceObserver?.invoke(vector,row)}}
    unresolvedLearningSource=source;unresolvedLearning=unresolved.toList()
    return learning
-  }catch(t:Throwable){tracker.restore(saved);throw t}
+  }catch(t:Throwable){taskCache?.second?.clear();tracker.restore(saved);throw t}
   finally{tracker.evidenceObserver=null}
  }
  private fun person(w:Window):Person? {
@@ -559,6 +587,7 @@ class StableSpeakerAssignments(
  }
  @Synchronized override fun close(){
   if(closed)return;closed=true
+  taskEmbeddingCache?.second?.clear();taskEmbeddingCache=null
   unresolvedLearningSource=null;unresolvedLearning=emptyList()
   shortWindows.clear();displayWindows=null
   try{qualityVad.close()}finally{try{matcher.close()}finally{try{tracker.close()}finally{analyzer.close()}}}

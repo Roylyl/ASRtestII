@@ -10,6 +10,8 @@ import re
 import subprocess
 import unicodedata
 
+from asr_regression_evidence import app_trace, check_run, exact_tokens, file_record
+
 
 RATE = 16000
 SPECIAL = {"待定", "说话人未识别", "多人重叠"}
@@ -223,24 +225,32 @@ def raw_plan(result):
             for row in trace["regions"]]
 
 
-def read_arm(folder, samples):
-    result = load(folder / "result.json")
+def read_arm(folder, samples, selector=None, strict=False):
+    payload = load(folder / "result.json")
+    result = file_record(payload, selector)
     if result.get("sample_rate", RATE) != RATE:
         raise ValueError(f"需要16kHz原始采样坐标: {folder}")
     run = optional_json(folder / "run.json")
-    if run.get("samples", samples) != samples:
+    if not strict and run.get("samples", result.get("input_samples", samples)) != samples:
         raise ValueError(f"回放读取了不同的样本数量: {folder}")
     runtime = optional_json(folder / "model-metrics.json")
     if runtime.get("errors"):
         raise ValueError(f"模型回放有错误，详见 {folder / 'model-metrics.json'}")
-    rows = result["speaker_turn_transcripts"]
+    rows = result.get("speaker_turn_transcripts", result.get("segments", []))
     full = result.get("continuous_text_original")
     if full is None:
-        full = "".join(row.get("text", "") for row in rows)
+        full = result.get("text", "") if not rows else "".join(row.get("text", "") for row in rows)
     metrics = dict(timing=run, operations=runtime.get("operations", {}),
-                   trace=result.get("file_run_trace") or result.get("run_trace"),
+                   trace=app_trace(result), run_id=payload.get("run_id"), run_config=payload.get("run_config"),
+                   source_revision=payload.get("commit"), batch_stage_ms=payload.get("stage_ms") if result is not payload else None,
                    rtf=run["seconds"] * RATE / samples if "seconds" in run else None)
-    return result, labelled_rows(rows, samples), full, metrics
+    input_count = result.get("input_samples") or run.get("samples")
+    row_limit = max(samples, input_count) if strict and type(input_count) is int else samples
+    trace = app_trace(result)
+    file_ms = trace.get("stage_ms", {}).get("file_pipeline") if trace and isinstance(trace.get("stage_ms"), dict) else None
+    if "seconds" not in run and type(file_ms) in (float, int) and file_ms >= 0:
+        metrics["rtf"] = file_ms * RATE / (1000 * samples)
+    return result, labelled_rows(rows, row_limit), full, metrics
 
 
 def manifest_paths(root, config, contents):
@@ -259,7 +269,33 @@ def manifest_paths(root, config, contents):
     return paths
 
 
-def run_case(root, output, case, arms, execute):
+def coverage(spans, left, right):
+    return [(max(start, left), min(end, right), owner) for start, end, owner in spans
+            if start < right and end > left]
+
+
+def window_text(regions, left, right):
+    crossing = sum(start < left < end or start < right < end for start, end, _ in regions)
+    text = "".join(value or "" for start, end, value in regions if start >= left and end <= right)
+    return text, crossing
+
+
+def expected_evidence(case, name, arm, manifest_sha, artifacts):
+    metadata = arm.get("metadata", {})
+    measured = {key: artifacts[f"model:{name}:{key}"]["sha256"] for key in arm.get("models", {})}
+    declared = metadata.get("model_sha256")
+    if measured and all(measured.values()) and declared is not None and measured != declared:
+        raise ValueError(f"{name}模型文件与锁定的model_sha256不一致")
+    views = case.get("pcm_view_sha256_by_arm", {})
+    return dict(source_revision=metadata.get("source_revision"),
+                sample_count=case["samples"], manifest_sha256=manifest_sha,
+                execution_config=metadata.get("execution_config"),
+                pcm_view_sha256=views.get(name, case.get("pcm_view_sha256")),
+                raw_pcm_sha256=case.get("raw_pcm_sha256"),
+                model_sha256=declared if declared is not None else measured if measured and all(measured.values()) else None)
+
+
+def run_case(root, output, case, arms, execute, strict=False, manifest_sha=None, artifacts=None):
     name, samples = case["id"], case["samples"]
     if not ID.fullmatch(name) or name in {".", ".."} or not isinstance(samples, int) or samples <= 0:
         raise ValueError("case id或samples无效")
@@ -273,34 +309,65 @@ def run_case(root, output, case, arms, execute):
             folder.mkdir(parents=True, exist_ok=True)
             if (folder / "result.json").exists():
                 raise FileExistsError(f"保护已有的结果，请使用新输出目录: {folder}")
-            values = dict(case=name, arm=arm, input=str((root / case["input"]).resolve(strict=True)), output=str(folder))
+            values = dict(case=name, arm=arm, input=str((root / case["input"]).resolve(strict=True)), output=str(folder),
+                          manifest_sha256=manifest_sha or "")
             with (folder / "runner.log").open("wb") as log:
                 subprocess.run([arg.format_map(values) for arg in config["argv"]], cwd=root,
                                stdout=log, stderr=subprocess.STDOUT, check=True)
         paths.append(folder)
-    runs = [read_arm(folder, samples) for folder in paths]
-    predicted = [item[1] for item in runs]
+    runs = [read_arm(folder, samples, case.get("result_index"), strict) for folder in paths]
     report = dict(result_directories=[str(folder) for folder in paths], runtime=[item[3] for item in runs])
     left, right = (raw_plan(item[0]) for item in runs)
     report["exact_raw_plan_and_text"] = left == right if left is not None and right is not None else None
+    if strict:
+        report["decode_plan_status"] = "unverified" if left is None or right is None else "verified"
+        credentials = [optional_json(folder / "run-evidence.json") for folder in paths]
+        checks = [check_run(credentials[i], item[0], item[3]["timing"], item[3]["operations"],
+                            expected_evidence(case, arm, arms[arm], manifest_sha, artifacts), app=item[3])
+                  for i, (arm, item) in enumerate(zip(arms, runs))]
+        views = [check["pcm_view_sha256"] for check in checks]
+        equal_view = views[0] == views[1] if all(views) else None
+        status = ("mismatch" if any(check["status"] == "mismatch" for check in checks)
+                  or (case.get("same_pcm_required", True) and equal_view is False)
+                  else "verified" if all(check["status"] == "verified" for check in checks) else "unverified")
+        report["run_evidence"] = dict(status=status, actual_pcm_equal=equal_view, arms=checks)
+        actual_counts = [check["asr_decode_calls"]["actual"] for check in checks]
+        report["exact_asr_decode_calls"] = actual_counts[0] == actual_counts[1] if None not in actual_counts else None
+        tokens = [exact_tokens(credential, plan) for credential, plan in zip(credentials, (left, right))]
+        report["exact_tokens_and_timestamps"] = tokens[0] == tokens[1] if None not in tokens else None
+        if status == "mismatch":
+            report["evaluation_status"] = "blocked_by_run_evidence"
+            return report
+
+    declared_range = case.get("evaluation_range", {})
+    begin = declared_range.get("start_sample", 0)
+    end = declared_range.get("end_sample", case.get("reference_text_end_sample", samples) if strict else samples)
+    if type(begin) is not int or type(end) is not int or not 0 <= begin < end <= samples:
+        raise ValueError(f"共同评估区间不在音频范围内: {name}")
+    report["evaluation_range"] = dict(start_sample=begin, end_sample=end)
+    predicted = [coverage(item[1], begin, end) for item in runs]
     if "reference_text" in case:
         text = (root / case["reference_text"]).read_text(encoding="utf-8-sig")
-        boundary = case.get("reference_text_end_sample", samples)
-        if not 0 < boundary <= samples:
+        boundary = case.get("reference_text_end_sample", end)
+        if type(boundary) is not int or not begin < boundary <= end:
             raise ValueError(f"人工稿截止采样点不在音频范围内: {name}")
-        if boundary == samples:
+        if begin == 0 and boundary == samples:
             report["cer"] = [character_errors(text, item[2]) for item in runs]
         else:
             regions = [plan if plan is not None else [
-                (row["start_sample"], row["end_sample"], row.get("text")) for row in item[0]["speaker_turn_transcripts"]
+                (row["start_sample"], row["end_sample"], row.get("text"))
+                for row in item[0].get("speaker_turn_transcripts", item[0].get("segments", []))
             ] for plan, item in zip((left, right), runs)]
-            report["cer"] = [character_errors(text, "".join(value or "" for _, end, value in rows if end <= boundary))
-                             for rows in regions]
-            report["cer_crossing_regions_excluded"] = [sum(start < boundary < end for start, end, _ in rows)
-                                                       for rows in regions]
+            hypotheses, crossings = zip(*(window_text(rows, begin, boundary) for rows in regions))
+            report["cer_crossing_regions_excluded"] = list(crossings)
+            if strict and any(crossings):
+                report["cer"] = None
+                report["cer_status"] = "unverified_crossing_reference_boundary"
+            else:
+                report["cer"] = [character_errors(text, hypothesis) for hypothesis in hypotheses]
         report["cer_reference_end_sample"] = boundary
     if "reference_rttm" in case:
-        truth = rttm(root / case["reference_rttm"], samples, case.get("recording"))
+        truth = coverage(rttm(root / case["reference_rttm"], samples, case.get("recording")), begin, end)
         if not truth:
             raise ValueError(f"人工RTTM在计分范围内没有记录: {name}")
         confusion = [confusion_for(truth, hypothesis) for hypothesis in predicted]
@@ -313,7 +380,7 @@ def run_case(root, output, case, arms, execute):
                                                         for label in {pair[0] for pair in matrix}))
                                         for matrix in confusion]
         report["display"] = display_comparison(truth, predicted, mappings)
-        report["der"] = [diarization(truth, rttm(folder / "tracks.rttm", samples))
+        report["der"] = [diarization(truth, coverage(rttm(folder / "tracks.rttm", samples), begin, end))
                          if (folder / "tracks.rttm").is_file() else None for folder in paths]
     return report
 
@@ -324,6 +391,7 @@ def main():
     parser.add_argument("output", type=Path, help="仓库外的报告与运行目录")
     parser.add_argument("--execute", action="store_true", help="运行可信本地清单的argv，否则读取已有结果")
     parser.add_argument("--fingerprint", action="store_true", help="冻结本轮源音、标注和模型的SHA-256，每个文件只读取一次")
+    parser.add_argument("--strict", action="store_true", help="按运行凭据验证输入、配置、模型和实测调用")
     args = parser.parse_args()
     root = args.manifest.resolve().parent
     config = load(args.manifest)
@@ -331,19 +399,30 @@ def main():
         parser.error("需要两个对照臂和至少一条不重复的录音")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    config_bytes = json.dumps(config, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    manifest_sha = hashlib.sha256(config_bytes).hexdigest() if args.fingerprint or args.strict else None
+    artifacts = manifest_paths(root, config, args.fingerprint)
     metadata = {name: spec.get("metadata", {}) for name, spec in config["arms"].items()}
     report = dict(arm_order=list(config["arms"]), arm_metadata=metadata,
                   host=dict(platform=platform.platform(), python=platform.python_version()),
-                  input_artifacts=manifest_paths(root, config, args.fingerprint),
-                  cases={case["id"]: run_case(root, output, case, config["arms"], args.execute)
+                  input_artifacts=artifacts,
+                  cases={case["id"]: run_case(root, output, case, config["arms"], args.execute,
+                                             args.strict, manifest_sha, artifacts)
                          for case in config["cases"]})
-    if args.fingerprint:
-        config_bytes = json.dumps(config, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        report["manifest_sha256"] = hashlib.sha256(config_bytes).hexdigest()
+    if manifest_sha:
+        report["manifest_sha256"] = manifest_sha
     result = output / "paired-report.json"
     result.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(result)
+    if args.strict:
+        cases = report["cases"].values()
+        if any(case["run_evidence"]["status"] == "mismatch" for case in cases):
+            return 2
+        if any(case["run_evidence"]["status"] != "verified" or case["decode_plan_status"] != "verified"
+               or case.get("cer_status") for case in cases):
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

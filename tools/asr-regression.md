@@ -15,3 +15,13 @@ python tools/asr-regression.py C:/local-eval/manifest.json C:/local-eval/report
 人物时长按人工RTTM与有字行相交计算。默认每组固定一套使整场独说重合最大的一对一映射。如有独立确认的ID对照，可在场次中提供`identity_mappings`，按组名指定映射。只有运行器另外给出实际分人的`tracks.rttm`时才报告标准DER及其漏检、误报和混淆分项。有字行上的「多人重叠」只计显示状态。
 
 人工稿提前截止时填写`reference_text_end_sample`。跨过截止点的输出区间整段排除，报告相应数量。真实重叠可能影响按时间顺序计算的CER，需结合逐段结果解释。
+
+## 严格验收
+
+加`--strict`检查运行凭据。多条WAV一起导入时，通过场次的零起始`result_index`从应用输出的`results`选取同一条录音。阶段耗时、活动/声纹统计和实际应用配置直接从该导出的JSON读取。
+
+锁定清单时，在对照组`metadata`中填写`source_revision`、实际`execution_config`和`model_sha256`。若由`models`文件路径提供模型锁定，验收时同时加`--fingerprint`。在场次填写`pcm_view_sha256`和`samples`，也可填写`raw_pcm_sha256`。如实验有意改变预处理，可按组在`pcm_view_sha256_by_arm`分别锁定视图，设置`same_pcm_required`为`false`并保留实际配对视图差异。
+
+每组运行器写出`run-evidence.json`，记录该次执行实际使用的`source_revision`、`execution_config`、`model_sha256`、`pcm_view_sha256`、`sample_count`、`manifest_sha256`及`asr_decode_calls`。实际主ASR调用也可取自`model-metrics.json`。文件运行器可通过`argv`的`{manifest_sha256}`获取本次清单指纹。应在实际执行时捕获PCM、模型和配置，避免把期望值照抄为实测凭据。可追加`token_regions`，每项提供原区间`start_sample`、`end_sample`、`text`、`tokens`和`timestamps`。
+
+报告分别给出`verified`、`unverified`或`mismatch`。缺凭据或原始解码计划的旧报告仍可用于诊断，退出码为1。证据冲突时跳过该场评分，退出码为2。默认两组使用同一人工覆盖区间。用`evaluation_range`锁定采样起止。有输出区间跨过人工稿边界时，严格模式保留原因，暂停给出该场CER。

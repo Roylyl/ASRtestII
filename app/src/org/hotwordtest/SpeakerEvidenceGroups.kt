@@ -287,6 +287,41 @@ internal class SpeakerEvidenceGroups(private val dimension:Int,private val confi
   return Center(sum,restored,legacyWeight)
  }
 
+ /** Exports retained supports independently of the truncated display diagnostics. */
+ fun acousticSupports(model: String): Pair<AcousticEvidenceIndex, List<AcousticConstraintGrouping.Anchor>> {
+  require(model.isNotBlank())
+  val index = AcousticEvidenceIndex()
+  val anchors = mutableListOf<AcousticConstraintGrouping.Anchor>()
+  fun record(groupId: String, kind: AcousticEvidenceIndex.OwnerKind, support: Support, vector: FloatArray?) {
+   val view = FileSourceIdentity.diagnosticId(support.source) ?: support.source
+   val span = AcousticEvidenceIndex.Span(support.start, support.end)
+   val family = AcousticEvidenceIndex.Span(support.familyStart, support.familyEnd)
+   val track = support.activityTrack.takeIf { it.isNotBlank() }?.let {
+    AcousticEvidenceIndex.Track(view, AcousticEvidenceIndex.Span(support.analysisWindowStart, support.analysisWindowEnd), it)
+   }
+   val owner = AcousticEvidenceIndex.Owner(groupId, kind)
+   val stage = if (kind == AcousticEvidenceIndex.OwnerKind.IDENTITY) AcousticEvidenceIndex.Stage.CONFIRMED
+               else AcousticEvidenceIndex.Stage.TENTATIVE
+   val id = "${kind.name}:$groupId:${key(support)}"
+   index.record(AcousticEvidenceIndex.Event(id, owner, view, span, family, track, stage))
+   if (vector != null) anchors.add(AcousticConstraintGrouping.Anchor(id, model, vector.toList()))
+  }
+  for (group in groups) {
+   val refs = group.initial.associate { it.support to it.vector }
+   group.supports.forEach { record(group.id, AcousticEvidenceIndex.OwnerKind.IDENTITY, it, refs[it]) }
+  }
+  for (candidate in pending) {
+   candidate.supports.forEach { record(candidate.id, AcousticEvidenceIndex.OwnerKind.LONG_CANDIDATE, it, null) }
+  }
+  for (group in shortGroups) {
+   group.members.forEach { record(group.id, AcousticEvidenceIndex.OwnerKind.IDENTITY, it.support, it.vector) }
+  }
+  for (candidate in shortPending) {
+   record(candidate.id, AcousticEvidenceIndex.OwnerKind.SHORT_CANDIDATE, candidate.support, null)
+  }
+  return index to anchors.toList()
+ }
+
  fun snapshot():JSONArray {
   val out=JSONArray()
   groups.forEach{g->out.put(writeCenter(JSONObject().put("id",g.id),g.center).put("count",g.count).put("supports",JSONArray().apply{g.supports.forEach{put(it.json())}}).put("initial_references",references(g.initial)))}
