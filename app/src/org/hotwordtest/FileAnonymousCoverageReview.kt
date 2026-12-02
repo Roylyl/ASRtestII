@@ -7,9 +7,10 @@ import org.json.JSONObject
 /** A second opinion for unresolved file subtitles using the first pass's independent voice windows. */
 internal object FileAnonymousCoverageReview {
  fun recoverKnown(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,file:JSONObject,
-                  references:KnownIdentityReferences?,cancelled:()->Boolean):KnownIdentityRecovery.Result =
+                  references:KnownIdentityReferences?,mode:KnownIdentityRecovery.Mode=KnownIdentityRecovery.Mode.B0,
+                  cancelled:()->Boolean):KnownIdentityRecovery.Result =
   KnownIdentityRecovery.apply(assets,config,samples,file.getJSONObject("raw_speech_activity"),
-   file.optJSONArray("asr_segments"),file.getJSONArray("speaker_turn_transcripts"),references,cancelled)
+   file.optJSONArray("asr_segments"),file.getJSONArray("speaker_turn_transcripts"),references,cancelled,mode)
 
  private const val NEW_GROUP_MAX = 0.33
  private const val WINDOW_SAMPLES = 48_000

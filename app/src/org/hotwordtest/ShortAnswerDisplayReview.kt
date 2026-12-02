@@ -20,7 +20,7 @@ internal object ShortAnswerDisplayReview {
  private const val MAX_CHANGE_CHECKS=2
  private const val MAX_ROWS=12
  private const val MAX_GROUPS=4
- private const val REVIEW_CONTEXT=30*RATE
+ private const val REVIEW_CONTEXT=KnownActivityReview.CONTEXT_SAMPLES
  private const val MAX_EXTRACTIONS_PER_MODEL=96
  private const val SUPPLEMENT_ROWS=64
  private const val SUPPLEMENT_EXTRACTIONS=128
@@ -650,7 +650,7 @@ internal object ShortAnswerDisplayReview {
      val segments=session.process(samples.copyOfRange(origin,origin+size)).getJSONArray("segments")
      active()
      for(query in group){
-      if(singleTrackThroughout(segments,query.range.start-origin,query.range.end-origin))verified.add(query.index)
+      if(KnownActivityReview.singleTrackThroughout(segments,query.range.start-origin,query.range.end-origin))verified.add(query.index)
      }
     }
    }
@@ -661,27 +661,21 @@ internal object ShortAnswerDisplayReview {
 
  internal fun confirmKnownIdentityActivity(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,
                                           start:Int,end:Int,active:()->Unit):Boolean =
-  0 in consistentActivity(assets,config,samples,listOf(Query(0,Range(start,end),emptyMap())),active)
+  0 in confirmKnownIdentityActivities(assets,config,samples,listOf(KnownActivityReview.Window(0,start,end)),false,active).verified
+
+ internal fun confirmKnownIdentityActivities(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,
+                                            windows:List<KnownActivityReview.Window>,reuse:Boolean,
+                                            active:()->Unit):KnownActivityReview.Result =
+  KnownActivityReview.check(samples,windows,reuse,active){
+   val session=DiarizationTest.Session(assets,SpeakerModels.CAM,-1,similarityThreshold=config.clusterThreshold,rawActivity=true)
+   object:KnownActivityReview.Session {
+    override fun process(samples:FloatArray)=session.process(samples).getJSONArray("segments")
+    override fun close()=session.close()
+   }
+  }
 
  internal fun usableSpeechWindow(samples:FloatArray,start:Int,end:Int):Boolean =
   hasUsableQueryAudio(samples,Range(start,end))
-
- /** Native segments are ordered by start time. Scan past full coverage to detect a second overlapping track. */
- private fun singleTrackThroughout(segments:JSONArray,start:Int,end:Int):Boolean {
-  var track:Int?=null
-  var covered=start
-  for(i in 0 until segments.length()){
-   val span=segments.getJSONObject(i)
-   val left=maxOf(start,ceil(span.getDouble("start_seconds")*RATE).toInt())
-   val right=minOf(end,floor(span.getDouble("end_seconds")*RATE).toInt())
-   if(right<=left)continue
-   val id=span.getInt("speaker_id")
-   if(left>covered||(track!=null&&id!=track))return false
-   track=id
-   covered=maxOf(covered,right)
-  }
-  return covered==end
- }
 
  private fun hasUsableQueryAudio(samples:FloatArray,query:Range):Boolean {
   var power=0.0

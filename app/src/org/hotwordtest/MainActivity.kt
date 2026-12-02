@@ -1339,6 +1339,8 @@ class MainActivity:Activity(){
   val freshQuality=probeManifest!=null&&intent.getBooleanExtra("probeFreshQualityVad",false)
   val reuseEmbeddings=probeManifest!=null&&intent.getBooleanExtra("probeEmbeddingCache",false)
   val recoverKnown=probeManifest!=null&&intent.getBooleanExtra("probeKnownIdentityRecovery",false)
+  val knownIdentityMode=if(recoverKnown)KnownIdentityRecovery.Mode.read(intent.getStringExtra("probeKnownIdentityMode"))
+   else KnownIdentityRecovery.Mode.B0
   val requestedRunId=if(probeManifest!=null)intent.getStringExtra("probeRunId")?.takeIf{it.matches(Regex("[A-Za-z0-9_-]{1,80}"))}else null
   val runId=requestedRunId?:java.util.UUID.randomUUID().toString()
   val started=System.nanoTime()
@@ -1571,7 +1573,7 @@ class MainActivity:Activity(){
         val reviewStarted=System.nanoTime()
         try{
          val verified=FileAnonymousCoverageReview.recoverKnown(assets,decisionConfig,samples,data,
-          aligned!!.knownIdentityReferences(sourceIdentity)){!startRequested}
+          aligned!!.knownIdentityReferences(sourceIdentity),knownIdentityMode){!startRequested}
          data.put("speaker_turn_transcripts",verified.rows).put("known_identity_recovery",verified.diagnostics)
          trace.applied("review_known_identities")
         }catch(e:InterruptedException){throw e}catch(e:Exception){
@@ -1776,6 +1778,7 @@ class MainActivity:Activity(){
        executed.put("quality_vad_mode",if(freshQuality)"fresh" else "reused")
        executed.put("task_embedding_cache",reuseEmbeddings&&useSpeaker)
        executed.put("review_known_identities",recoverKnown)
+       if(recoverKnown)executed.put("review_known_identities_mode",knownIdentityMode.name)
        payload.put("android_probe_evidence",probeAudit.buildEvidence(applicationContext,probeManifest,payload))
       }
       val target=if(requestedRunId==null)"batch-result.json" else "batch-result-$requestedRunId.json"

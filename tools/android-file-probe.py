@@ -67,6 +67,8 @@ def run(args):
                   "--es", "probeManifestSha256", args.manifest_sha256,
                   "--ez", "probeFreshQualityVad", str(args.fresh_quality_vad).lower(),
                   "--ez", "probeEmbeddingCache", str(args.embedding_cache).lower(),
+                  "--ez", "probeKnownIdentityRecovery", str(args.known_identity_mode is not None).lower(),
+                  "--es", "probeKnownIdentityMode", args.known_identity_mode or "B0",
                   "--ez", "probeWavAntialias", str(args.antialias).lower(), timeout=60)
     (out / "launch.txt").write_bytes(launch)
     remote = f"{directory}/batch-result-{run_id}.json"
@@ -122,6 +124,7 @@ def main():
     parser.add_argument("--fresh-quality-vad", action="store_true")
     parser.add_argument("--embedding-cache", action="store_true")
     parser.add_argument("--antialias", action="store_true")
+    parser.add_argument("--known-identity-mode", choices=("B0", "P1", "R1", "R2"))
     args = parser.parse_args()
     if not SHA256.fullmatch(args.manifest_sha256) or args.timeout < 1:
         parser.error("运行清单指纹或超时设置无效")

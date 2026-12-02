@@ -138,8 +138,11 @@ internal class KnownIdentityReferences private constructor(
  val coordinates:FileSourceIdentity.OriginalCoordinates,
  val byIdentity:Map<String,List<AcousticEvidenceIndex.Event>>,
  val tentativeByIdentity:Map<String,List<AcousticEvidenceIndex.Event>>,
+ val comparisonInventory:Map<String,ComparisonInventory>,
  val registeredCompetition:Boolean
 ) {
+ data class ComparisonInventory(val candidates:List<AcousticEvidenceIndex.Event>,val excluded:Map<String,Int>)
+
  companion object {
   private data class Activity(val span:AcousticEvidenceIndex.Span,val track:AcousticEvidenceIndex.Track)
 
@@ -204,23 +207,44 @@ internal class KnownIdentityReferences private constructor(
    }
    val events=index.snapshot()
    val usable=events.mapNotNull(::recoveryEvent).associateBy{it.id}
-   val use=AcousticEvidenceIndex(events.map{usable[it.id]?:it}).audit().use
+   val audit=AcousticEvidenceIndex(events.map{usable[it.id]?:it}).audit()
+   val conflictReasons=mutableMapOf<String,String>()
+   for(conflict in audit.conflicts){
+    val reason=if(conflict.actualSampleOverlap)"cross_owner_sample_conflict" else "family_only_conflict"
+    for(event in listOf(conflict.left,conflict.right)){
+     if(conflictReasons[event.id]!="cross_owner_sample_conflict")conflictReasons[event.id]=reason
+    }
+   }
    val order=compareBy<AcousticEvidenceIndex.Event>({it.span.start},{it.span.end},{it.id})
    val confirmed=linkedMapOf<String,MutableList<AcousticEvidenceIndex.Event>>()
    val tentative=linkedMapOf<String,MutableList<AcousticEvidenceIndex.Event>>()
-   for(event in events)when(event.stage){
-    AcousticEvidenceIndex.Stage.CONFIRMED->{
-     val refs=confirmed.getOrPut("anonymous:"+event.owner.id,::mutableListOf)
-     if(use[event.id]==AcousticEvidenceIndex.Use.INDEPENDENT)usable[event.id]?.let(refs::add)
+   val alternatives=linkedMapOf<String,MutableList<AcousticEvidenceIndex.Event>>()
+   val exclusions=linkedMapOf<String,MutableMap<String,Int>>()
+   for(event in events){
+    val (id,legacy,admitted)=when(event.stage){
+     AcousticEvidenceIndex.Stage.CONFIRMED->Triple("anonymous:"+event.owner.id,confirmed,AcousticEvidenceIndex.Use.INDEPENDENT)
+     AcousticEvidenceIndex.Stage.TENTATIVE->Triple(event.owner.kind.name+":"+event.owner.id,tentative,AcousticEvidenceIndex.Use.RESERVED)
+     AcousticEvidenceIndex.Stage.COMPARE_ONLY->continue
     }
-    AcousticEvidenceIndex.Stage.TENTATIVE->{
-     val refs=tentative.getOrPut(event.owner.kind.name+":"+event.owner.id,::mutableListOf)
-     if(use[event.id]==AcousticEvidenceIndex.Use.RESERVED)usable[event.id]?.let(refs::add)
+    val refs=legacy.getOrPut(id,::mutableListOf)
+    val comparisons=alternatives.getOrPut(id,::mutableListOf)
+    val candidate=usable[event.id]
+    val use=audit.use[event.id]
+    if(use==admitted)candidate?.let(refs::add)
+    // REPLAY never changes the consumption audit. Its conflicting neighbours are already
+    // quarantined, and the query planner can select only a disjoint pair from this inventory.
+    val reason=conflictReasons[event.id]?:when{
+     candidate==null->"missing_provenance"
+     use==admitted||use==AcousticEvidenceIndex.Use.REPLAY->null
+     else->"missing_provenance"
     }
-    AcousticEvidenceIndex.Stage.COMPARE_ONLY->Unit
+    if(reason==null)comparisons.add(checkNotNull(candidate))
+    else exclusions.getOrPut(id,::linkedMapOf).let{it[reason]=(it[reason]?:0)+1}
    }
    return KnownIdentityReferences(view,coordinates,confirmed.mapValues{it.value.sortedWith(order)},
-    tentative.mapValues{it.value.sortedWith(order)},registeredCompetition)
+    tentative.mapValues{it.value.sortedWith(order)},alternatives.mapValues{(id,candidates)->
+     ComparisonInventory(candidates.sortedWith(order),exclusions[id]?.toMap().orEmpty())
+    },registeredCompetition)
   }
  }
 }
