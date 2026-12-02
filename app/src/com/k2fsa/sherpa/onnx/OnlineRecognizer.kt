@@ -3,6 +3,7 @@
 package com.k2fsa.sherpa.onnx
 
 import android.content.res.AssetManager
+import org.hotwordtest.AndroidFileProbeEvidence
 
 data class EndpointRule(
     var mustContainNonSilence: Boolean,
@@ -105,6 +106,14 @@ class OnlineRecognizer(
         require(ptr != 0L) {
             "Invalid OnlineRecognizerConfig: failed to create native OnlineRecognizer"
         }
+        if (AndroidFileProbeEvidence.current() != null) {
+            val model = config.modelConfig
+            AndroidFileProbeEvidence.model(assetManager, model.transducer.encoder)
+            AndroidFileProbeEvidence.model(assetManager, model.transducer.decoder)
+            AndroidFileProbeEvidence.model(assetManager, model.transducer.joiner)
+            AndroidFileProbeEvidence.model(assetManager, model.tokens)
+            AndroidFileProbeEvidence.model(assetManager, model.bpeVocab)
+        }
     }
 
     protected fun finalize() {
@@ -122,7 +131,7 @@ class OnlineRecognizer(
     }
 
     fun reset(stream: OnlineStream) = reset(ptr, stream.ptr)
-    fun decode(stream: OnlineStream) = decode(ptr, stream.ptr)
+    fun decode(stream: OnlineStream) = decode(ptr, stream.ptr).also { AndroidFileProbeEvidence.count("asr_native_steps") }
     fun isEndpoint(stream: OnlineStream) = isEndpoint(ptr, stream.ptr)
     fun isReady(stream: OnlineStream) = isReady(ptr, stream.ptr)
     fun getResult(stream: OnlineStream): OnlineRecognizerResult {

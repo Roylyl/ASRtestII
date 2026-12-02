@@ -354,7 +354,7 @@ def run_case(root, output, case, arms, execute, strict=False, manifest_sha=None,
         if begin == 0 and boundary == samples:
             report["cer"] = [character_errors(text, item[2]) for item in runs]
         else:
-            regions = [plan if plan is not None else [
+            regions = [plan if plan is not None and item[0].get("file_asr_alignment") != "legacy_fallback" else [
                 (row["start_sample"], row["end_sample"], row.get("text"))
                 for row in item[0].get("speaker_turn_transcripts", item[0].get("segments", []))
             ] for plan, item in zip((left, right), runs)]

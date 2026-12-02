@@ -70,7 +70,8 @@ object VoiceLearningStore {
                     val sourceStartSample:Long?=null,val sourceEndSample:Long?=null,val evidence:JSONObject?=null)
 
  private fun folder(context:Context)=File(context.filesDir,"voice-learning")
- private fun stateFile(context:Context)=AtomicFile(File(folder(context),"state.json"))
+ private fun statePath(context:Context)=File(folder(context),"state.json")
+ private fun stateFile(context:Context)=AtomicFile(statePath(context))
  private fun audioFile(context:Context,id:String):File {
   require(uuid.matches(id)){"学习样本编号无效"}
   return File(folder(context),"$id.wav")
@@ -315,10 +316,27 @@ object VoiceLearningStore {
   if(objects(load(context).getJSONArray("candidates")).none{it.getString("id")==id})null else audioFile(context,id).takeIf{it.isFile}
  }
  internal fun templateSnapshot(context:Context,model:String):Map<String,List<FloatArray>> = synchronized(lock){
-  objects(load(context).getJSONArray("samples")).groupBy{it.getString("profile")}.mapValues{(_,items)->
+  templateVectors(load(context),model)
+ }
+ /** Hold the same lock across snapshots of supplement vectors and registered profiles. */
+ internal fun <T> matcherSnapshot(context:Context,model:String,readOnly:Boolean,initialOnly:Boolean,
+                                  profiles:()->T):Pair<T,Map<String,List<FloatArray>>> = synchronized(lock){
+  val state=if(!readOnly)load(context) else {
+   val file=statePath(context)
+   require(!File(file.path+".bak").exists()&&!File(file.path+".new").exists()){"声纹学习库有未恢复的事务"}
+   if(!file.exists())empty() else {
+    require(file.isFile&&file.length()<=8L*1024*1024){"声纹学习库不可读取"}
+    JSONObject(file.readText(Charsets.UTF_8)).also{
+     require(it.getInt("version")==1&&!it.has("recurring_commit")){"声纹学习库有未恢复的事务"}
+    }
+   }
+  }
+  profiles() to if(initialOnly)emptyMap() else templateVectors(state,model)
+ }
+ private fun templateVectors(state:JSONObject,model:String):Map<String,List<FloatArray>> =
+  objects(state.getJSONArray("samples")).groupBy{it.getString("profile")}.mapValues{(_,items)->
    items.mapNotNull{it.getJSONObject("vectors").optJSONArray(model)?.let(::vector)}
   }
- }
  internal fun modelSupport(context:Context):Map<String,Set<String>> = synchronized(lock){
   objects(load(context).getJSONArray("samples")).groupBy{it.getString("profile")}.mapValues{(_,items)->
    items.flatMap{it.getJSONObject("vectors").keys().asSequence().toList()}.toSet()

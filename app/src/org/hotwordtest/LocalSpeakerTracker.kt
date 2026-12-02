@@ -35,6 +35,7 @@ class LocalSpeakerTracker(assets: AssetManager, modelKey: String = SpeakerModels
  }
  fun reset()=groups.clear()
  fun snapshot():org.json.JSONArray=groups.snapshot()
+ internal fun acousticSupports(originals:Map<String,FileSourceIdentity.OriginalCoordinates>)=groups.acousticSupports(modelName,originals)
  fun restore(saved:org.json.JSONArray)=groups.restore(saved)
  fun resolvePending(pendingKey:String?):String?=groups.resolved(pendingKey)
 

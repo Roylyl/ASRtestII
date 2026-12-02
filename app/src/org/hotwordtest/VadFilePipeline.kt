@@ -10,6 +10,7 @@ import org.json.JSONObject
 
 /** File input only: positions refer to the input waveform after conversion to 16kHz mono. */
 class VadFilePipeline(private val assets: AssetManager, private val vadKey:String=VadModelFactory.SILERO) {
+ internal var decodePlan:DecodePlan?=null
  companion object {
   const val SAMPLE_RATE=16000
   const val WINDOW=512
@@ -85,7 +86,9 @@ class VadFilePipeline(private val assets: AssetManager, private val vadKey:Strin
      }
      stream.acceptWaveform(FloatArray(TAIL_SAMPLES),SAMPLE_RATE);stream.inputFinished()
      while(recognizer.isReady(stream)){checkCancelled();recognizer.decode(stream)}
-     val text=recognizer.getResult(stream).text
+     val result=recognizer.getResult(stream)
+     decodePlan?.decoded(start,end,result)
+     val text=result.text
      val segment=Segment(results.size,start,end,rawStart,rawEnd,text);results.add(segment);lastEnd=end;onFinal(segment)
     }finally{stream.release()}
   }

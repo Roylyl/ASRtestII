@@ -25,3 +25,9 @@ python tools/asr-regression.py C:/local-eval/manifest.json C:/local-eval/report
 每组运行器写出`run-evidence.json`，记录该次执行实际使用的`source_revision`、`execution_config`、`model_sha256`、`pcm_view_sha256`、`sample_count`、`manifest_sha256`及`asr_decode_calls`。实际主ASR调用也可取自`model-metrics.json`。文件运行器可通过`argv`的`{manifest_sha256}`获取本次清单指纹。应在实际执行时捕获PCM、模型和配置，避免把期望值照抄为实测凭据。可追加`token_regions`，每项提供原区间`start_sample`、`end_sample`、`text`、`tokens`和`timestamps`。
 
 报告分别给出`verified`、`unverified`或`mismatch`。缺凭据或原始解码计划的旧报告仍可用于诊断，退出码为1。证据冲突时跳过该场评分，退出码为2。默认两组使用同一人工覆盖区间。用`evaluation_range`锁定采样起止。有输出区间跨过人工稿边界时，严格模式保留原因，暂停给出该场CER。
+
+## 安卓文件实测
+
+使用`Build-Apk.ps1 -InternalProbe -BuildRoot <仓库外构建目录> -OutputApk <仓库外内测APK>`构建带探针的内测包。安装到空闲内测设备后，使用`android-file-probe.py`提交本地WAV或ZIP。它会用预先冻结的`--manifest-sha256`启动一条新任务，保存原始结果、实际模型凭据及运行前后设备采样。多WAV用`--index`指明当前计分条目，配对清单的`result_index`必须对应。没有连接设备时只产生`device_not_available`记录。
+
+分别使用`--fresh-quality-vad`、`--embedding-cache`或`--antialias`做单变量对照。`asr`调用数以完成解码的区间为单位，`asr_native_steps`是实际原生解码步数。`embedding`计独立提取器调用，`vad_input_frames`计送入原生VAD的帧。`quality_vad_loads`和`quality_vad_checks`分别记录质检加载和完成次数。设备内存及温度采样是运行前后快照。锁屏录音、通知停止和系统强杀恢复须在真机录音流程单独验收。

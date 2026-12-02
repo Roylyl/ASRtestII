@@ -9,6 +9,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import org.json.JSONArray
 
 /** A single, explicitly requested private recovery cache. PCM is never duplicated per context. */
 internal class LiveDeferredRecovery private constructor(
@@ -20,7 +21,8 @@ internal class LiveDeferredRecovery private constructor(
  data class Segment(val index:Int,val start:Long,val end:Long,val vadStart:Long,val vadEnd:Long,
                     val contextStart:Long,val contextEnd:Long,val text:String)
  data class Entry(val segment:Segment,val stage:Stage)
- data class Snapshot(val source:String,val config:String,val durableSamples:Long,val entries:List<Entry>,val audioComplete:Boolean){
+ data class Snapshot(val source:String,val config:String,val durableSamples:Long,val entries:List<Entry>,val audioComplete:Boolean,
+                     val attributions:Map<Int,String> = emptyMap()){
   fun hasContext(segment:Segment)=segment.contextStart>=0&&segment.contextEnd<=durableSamples
  }
 
@@ -46,6 +48,15 @@ internal class LiveDeferredRecovery private constructor(
 
  @Synchronized fun setStage(index:Int,stage:Stage):Boolean=appendEvent(12L){file->
   file.writeInt(STAGE);file.writeInt(index);file.writeInt(stage.ordinal)
+ }
+
+ /** The original text commit and this attribution update have separate crash-safe records. */
+ @Synchronized fun saveAttributions(index:Int,rows:JSONArray):Boolean {
+  val bytes=rows.toString().toByteArray(Charsets.UTF_8)
+  if(bytes.size>MAX_ATTRIBUTION_BYTES)return false
+  return appendEvent(12L+bytes.size){file->
+   file.writeInt(ATTRIBUTION);file.writeInt(index);file.writeInt(bytes.size);file.write(bytes)
+  }
  }
 
  private fun appendEvent(bytes:Long,write:(RandomAccessFile)->Unit):Boolean{
@@ -127,6 +138,7 @@ internal class LiveDeferredRecovery private constructor(
  companion object{
   const val MAX_PCM_BYTES=120L*1024*1024
   private const val MAX_TEXT_BYTES=256*1024
+  private const val MAX_ATTRIBUTION_BYTES=512*1024
   private const val MAX_STATE_BYTES=16L*1024*1024
   private const val MAX_CONFIG_BYTES=8192
   private const val MAX_BLOCK_SAMPLES=800
@@ -138,6 +150,7 @@ internal class LiveDeferredRecovery private constructor(
   private const val STATES="segments"
   private const val SEGMENT=0x4c445331
   private const val STAGE=0x4c445332
+  private const val ATTRIBUTION=0x4c445333
   private const val COMMITTED=0x4c444f4b
   private const val VERSION=1
   private val lock=Any()
@@ -173,13 +186,15 @@ internal class LiveDeferredRecovery private constructor(
      file.readLong() to file.readBoolean()
     }else 0L to false
     require(samples in 0..MAX_PCM_BYTES/2&&samples*2<=File(dir,AUDIO).length())
-    Snapshot(source,config,samples,readEntries(File(dir,STATES)),complete)
+    val events=readEntries(File(dir,STATES))
+    Snapshot(source,config,samples,events.first,complete,events.second)
    }catch(_:Exception){null}
   }
 
-  private fun readEntries(path:File):List<Entry>{
-   if(!path.isFile||path.length()>MAX_STATE_BYTES)return emptyList()
+  private fun readEntries(path:File):Pair<List<Entry>,Map<Int,String>>{
+   if(!path.isFile||path.length()>MAX_STATE_BYTES)return emptyList<Entry>() to emptyMap()
    val entries=linkedMapOf<Int,Entry>()
+   val attributions=linkedMapOf<Int,String>()
    RandomAccessFile(path,"r").use{file->
     var previous:Segment?=null
     try{
@@ -207,12 +222,19 @@ internal class LiveDeferredRecovery private constructor(
         val entry=entries[index]?:break
         entries[index]=entry.copy(stage=stage)
        }
+       ATTRIBUTION->{
+        val index=file.readInt();val length=file.readInt()
+        if(index !in entries||length !in 0..MAX_ATTRIBUTION_BYTES||file.filePointer+length+4>file.length())break
+        val bytes=ByteArray(length).also(file::readFully)
+        if(file.readInt()!=COMMITTED)break
+        attributions[index]=Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+       }
        else->break
       }
      }
     }catch(_:java.io.EOFException){}catch(_:CharacterCodingException){}
    }
-   return entries.values.toList()
+   return entries.values.toList() to attributions
   }
 
   private fun validSegment(row:Segment)=row.index in 0 until MAX_SEGMENTS&&row.start>=0&&row.end>row.start&&

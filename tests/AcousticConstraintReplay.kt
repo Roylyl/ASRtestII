@@ -8,7 +8,9 @@ import org.hotwordtest.AcousticEvidenceIndex.Track
 
 /** Read-only desktop replay of task snapshots and raw activity, without ASR rows or reference labels. */
 fun main(args: Array<String>) {
- require(args.size == 3) { "Usage: AcousticConstraintReplay <recording replay directory> <embedding model> <report.json>" }
+ require(args.size==3||args.size==4&&args[3]=="--local-support") {
+  "Usage: AcousticConstraintReplay <recording replay directory> <embedding model> <report.json> [--local-support]"
+ }
  val folder = File(args[0])
  val saved = JSONArray(File(folder, "snapshot.json").readText(Charsets.UTF_8))
  val raw = JSONObject(File(folder, "result.json").readText(Charsets.UTF_8)).getJSONObject("raw_speech_activity")
@@ -34,7 +36,8 @@ fun main(args: Array<String>) {
    Span(row.getLong("start_sample"), row.getLong("end_sample"))
   )
  }
- val result = AcousticConstraintGrouping.group(view, samples, activities, supports, anchors, config.strongMatch, config.ambiguityMargin)
+ val result=AcousticConstraintGrouping.group(view,samples,activities,supports,anchors,config.strongMatch,
+  config.ambiguityMargin,limitToAnchorCoverage=args.size==4)
  val audit = supports.audit()
  val conflicts = JSONArray()
  fun support(event: AcousticEvidenceIndex.Event) = JSONObject()

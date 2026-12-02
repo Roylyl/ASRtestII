@@ -7,11 +7,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** One task-scoped registry shared by files and live fragments. Activity tracks remain window-local. */
-class StableSpeakerAssignments(
+class StableSpeakerAssignments internal constructor(
  private val assets:AssetManager,private val context:Context,private val modelKey:String,
- private val decisionConfig:SpeakerDecisionConfig=SpeakerDecisionConfig(),
- private val evidenceObserver:((FloatArray,JSONObject)->Unit)?=null
+ private val decisionConfig:SpeakerDecisionConfig,
+ private val evidenceObserver:((FloatArray,JSONObject)->Unit)?,
+ frozenMatcher:WearerVoiceStore.Matcher?
 ):AutoCloseable {
+ constructor(assets:AssetManager,context:Context,modelKey:String,decisionConfig:SpeakerDecisionConfig=SpeakerDecisionConfig(),
+             evidenceObserver:((FloatArray,JSONObject)->Unit)?=null):this(assets,context,modelKey,decisionConfig,
+  evidenceObserver,null)
+
+ internal fun recoveryTemplateId():String=matcher.snapshotId()
  private data class Window(val source:String,val start:Long,val end:Long,val track:String,
                            val proof:JSONObject,val voice:JSONObject,val identity:JSONObject)
  private data class ShortObservation(val window:Window,val support:SpeakerEvidenceGroups.Support,
@@ -21,7 +27,9 @@ class StableSpeakerAssignments(
  private val tracker=LocalSpeakerTracker(assets,modelKey,decisionConfig=decisionConfig)
  private val analyzer=SpeechEvidence.Analyzer(context)
  private val qualityVad=QualityVadSession(context.assets)
- private val matcher=WearerVoiceStore.Matcher(context,modelKey,loadExtractor=false)
+ private val matcher=frozenMatcher?:if(AndroidFileProbeEvidence.current()!=null)
+  checkNotNull(WearerVoiceStore.Matcher.readOnlySnapshot(context,modelKey)){"无法只读获取任务初始声纹"}
+ else WearerVoiceStore.Matcher(context,modelKey,loadExtractor=false)
  private val windows=linkedMapOf<String,Window>()
  private val shortWindows=linkedMapOf<String,ShortObservation>()
  private val raw=linkedMapOf<String,Raw>()
@@ -34,6 +42,23 @@ class StableSpeakerAssignments(
  private var unresolvedLearning:List<SpeechEvidence.PureCandidate> = emptyList()
  private var closed=false
  private var taskEmbeddingCache:Pair<String,TaskEmbeddingCache>?=null
+ private val originalCoordinates=linkedMapOf<String,FileSourceIdentity.OriginalCoordinates>()
+
+ @Synchronized internal fun noteOriginalCoordinates(mapping:FileSourceIdentity.OriginalCoordinates){
+  check(!closed)
+  val previous=originalCoordinates.putIfAbsent(mapping.source,mapping)
+  check(previous==null||previous==mapping){"同一PCM来源的坐标映射不一致"}
+ }
+
+ @Synchronized internal fun acousticOwnershipAudit():JSONObject {
+  val (evidence,anchors)=tracker.acousticSupports(originalCoordinates)
+  val rows=evidence.snapshot()
+  val audit=evidence.audit()
+  val actual=audit.conflicts.count{it.actualSampleOverlap}
+  return JSONObject().put("supports",rows.size).put("supports_with_original_coordinates",rows.count{it.original!=null})
+   .put("retained_vectors",anchors.size).put("actual_cross_owner_sample_conflicts",actual)
+   .put("family_only_cross_owner_conflicts",audit.conflicts.size-actual)
+ }
 
  /** Desktop verification only until the native task has a device baseline. */
  @Synchronized internal fun enableTaskEmbeddingReuse(preprocessingId:String) {
@@ -59,9 +84,33 @@ class StableSpeakerAssignments(
   return out
  }
 
+ /** Prove a ZIP replay rebuilt the task state and the current source's original acoustic evidence. */
+ @Synchronized internal fun checkpointEvidence(source:String):String {
+  check(!closed)
+  fun Window.json()=JSONArray().put(this.source).put(start).put(end).put(track)
+   .put(proof).put(voice).put(identity)
+  return FileBatchResume.proof(JSONObject().put("tracker",tracker.snapshot())
+   .put("activities",JSONArray().apply{raw.values.filter{it.source==source}.forEach{put(it.json)}})
+   .put("windows",JSONArray().apply{windows.values.filter{it.source==source}.forEach{put(it.json())}})
+   .put("short_context",JSONArray().apply{shortWindows.forEach{(key,observation)->
+    put(JSONArray().put(key).put(observation.window.json()).put(observation.support.json()).put(observation.pcm!=null)
+     .put(JSONArray().apply{observation.verified.forEach{put(it.json())}}))
+   }})
+   .put("observed",JSONArray(observedCandidates.sorted())))
+ }
+
  /** A supplied evidence object must have been computed from exactly this FloatArray. */
  @Synchronized fun observe(samples:FloatArray,source:String,startSample:Long=0L,
-                           evidence:SpeechEvidence?=null):List<SpeechEvidence.PureCandidate> {
+                           evidence:SpeechEvidence?=null):List<SpeechEvidence.PureCandidate> =
+  observeInternal(samples,source,startSample,evidence){false}
+
+ @Synchronized internal fun rebuildCheckpointPrefix(samples:FloatArray,source:String,cancelled:()->Boolean) {
+  observeInternal(samples,source,0L,null,cancelled)
+  takeUnresolvedLearningCandidates(source)
+ }
+
+ private fun observeInternal(samples:FloatArray,source:String,startSample:Long,evidence:SpeechEvidence?,
+                             cancelled:()->Boolean):List<SpeechEvidence.PureCandidate> {
   unresolvedLearningSource=null;unresolvedLearning=emptyList()
   check(!closed){"说话人任务已经关闭"}
   require(samples.isNotEmpty()&&source.isNotBlank()&&startSample>=0)
@@ -82,6 +131,7 @@ class StableSpeakerAssignments(
   try{
    var offset=0
    while(offset<samples.size){
+    if(cancelled())throw InterruptedException("已停止")
     if(Thread.currentThread().isInterrupted)throw java.util.concurrent.CancellationException("说话人处理已取消")
     val end=if(evidence!=null)samples.size else minOf(samples.size,offset+30*16000)
     val wave=if(evidence!=null)samples else samples.copyOfRange(offset,end)
@@ -367,6 +417,7 @@ class StableSpeakerAssignments(
    // Only the recent, bounded recurrence pool needs unresolved PCM across observations.
    val outdated=shortPlan.entries.filter{it.value.pcm!=null}.dropLast(32)
    for(entry in outdated)entry.setValue(entry.value.copy(pcm=null))
+   if(cancelled())throw InterruptedException("已停止")
    windows.putAll(staged);shortWindows.putAll(shortPlan);raw.putAll(observedRaw);observedCandidates.addAll(completedCandidates)
    // Evidence from another source can resolve a pending task speaker as well.
    displayWindows=null

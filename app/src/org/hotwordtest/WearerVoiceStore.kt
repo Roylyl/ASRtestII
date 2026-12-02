@@ -5,6 +5,10 @@ import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.DataOutputStream
+import java.io.OutputStream
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import kotlin.math.sqrt
 
@@ -41,10 +45,11 @@ object WearerVoiceStore {
   catch(t:Throwable){atomic.failWrite(out);throw t}
  }
 
- private fun readFile(path:File,id:String):Profile? {
-  val atomic=AtomicFile(path)
+ private fun readFile(path:File,id:String,readOnly:Boolean=false):Profile? {
+  if(readOnly)require(!File(path.path+".bak").exists()&&!File(path.path+".new").exists()){"人物声纹有未恢复的事务"}
   if(!path.exists()&&!File(path.path+".bak").exists())return null
-  val json=JSONObject(atomic.openRead().bufferedReader(Charsets.UTF_8).use{it.readText()})
+  val input=if(readOnly)path.inputStream() else AtomicFile(path).openRead()
+  val json=JSONObject(input.bufferedReader(Charsets.UTF_8).use{it.readText()})
   val version=json.getInt("version")
   require(version==1||version==2){"声纹版本不支持，请重新登记"}
   val data=if(version==1) JSONObject().put(json.getString("model"),json.getJSONArray("embedding"))
@@ -69,21 +74,21 @@ object WearerVoiceStore {
   return readFile(file(context,model),"legacy-$model")
  }
 
- private fun allProfiles(context:Context):List<Profile>{
+ private fun allProfiles(context:Context,readOnly:Boolean=false):List<Profile>{
   val out=mutableListOf<Profile>()
   for(model in listOf(SpeakerModels.CAM,SpeakerModels.ERES)){
-   try{read(context,model)?.let{out.add(it)}}catch(e:Exception){
+   try{readFile(file(context,model),"legacy-$model",readOnly)?.let{out.add(it)}}catch(e:Exception){
     throw IllegalStateException("旧声纹读取失败，数据已保留：$model",e)
    }
   }
   val profileDir=directory(context)
   val files=if(!profileDir.exists()) emptyArray() else
    requireNotNull(profileDir.listFiles()){ "声纹目录无法读取，原数据未删除" }
-  val ids=files.filter{it.isFile}.map{it.name.removeSuffix(".bak").removeSuffix(".json")}
+  val ids=files.filter{it.isFile}.map{it.name.removeSuffix(".bak").removeSuffix(".new").removeSuffix(".json")}
    .filter{validId.matches(it)}.distinct().sorted()
   for(id in ids){
    val path=profileFile(context,id)
-   try{readFile(path,id)?.let{out.add(it)}}catch(e:Exception){
+   try{readFile(path,id,readOnly)?.let{out.add(it)}}catch(e:Exception){
     throw IllegalStateException("声纹读取失败，数据已保留：$id",e)
    }
   }
@@ -332,16 +337,60 @@ object WearerVoiceStore {
  }
 
  /** A task uses one consistent profile/template snapshot; subsequent tasks see confirmed changes. */
- class Matcher @JvmOverloads constructor(context:Context,modelKey:String,loadExtractor:Boolean=true,
-    private val initialOnly:Boolean=false,
-    private val acceptanceThreshold:Double=RegisteredSpeakerPolicy.forModel(modelKey).acceptanceThreshold,
-    private val identityMargin:Double=RegisteredSpeakerPolicy.forModel(modelKey).identityMargin):AutoCloseable {
+ class Matcher private constructor(context:Context,modelKey:String,loadExtractor:Boolean,
+    private val initialOnly:Boolean,private val acceptanceThreshold:Double,private val identityMargin:Double,
+    captured:Pair<List<Profile>,Map<String,List<FloatArray>>>):AutoCloseable {
+  @JvmOverloads constructor(context:Context,modelKey:String,loadExtractor:Boolean=true,initialOnly:Boolean=false,
+    acceptanceThreshold:Double=RegisteredSpeakerPolicy.forModel(modelKey).acceptanceThreshold,
+    identityMargin:Double=RegisteredSpeakerPolicy.forModel(modelKey).identityMargin):this(context,modelKey,loadExtractor,
+     initialOnly,acceptanceThreshold,identityMargin,capture(context,modelKey,initialOnly,readOnly=false))
+
+  internal companion object {
+   private fun capture(context:Context,modelKey:String,initialOnly:Boolean,readOnly:Boolean)=
+    VoiceLearningStore.matcherSnapshot(context,SpeakerModels.normalize(modelKey),readOnly,initialOnly){
+     synchronized(WearerVoiceStore){allProfiles(context,readOnly)}
+    }
+
+   /** Never invokes profile recovery, orphan cleanup, or an AtomicFile recovery read. */
+   fun readOnlySnapshot(context:Context,modelKey:String):Matcher?=try{
+    val policy=RegisteredSpeakerPolicy.forModel(modelKey)
+    Matcher(context,modelKey,false,false,policy.acceptanceThreshold,policy.identityMargin,
+     capture(context,modelKey,initialOnly=false,readOnly=true))
+   }catch(_:Exception){null}
+
+   fun readOnly(context:Context,modelKey:String,templateId:String?):Matcher? {
+    if(templateId==null)return null
+    return readOnlySnapshot(context,modelKey)?.takeIf{it.snapshotId()==templateId}
+   }
+
+   fun withoutRegisteredPeople(context:Context,modelKey:String):Matcher {
+    val policy=RegisteredSpeakerPolicy.forModel(modelKey)
+    return Matcher(context,modelKey,false,false,policy.acceptanceThreshold,policy.identityMargin,emptyList<Profile>() to emptyMap())
+   }
+  }
   init { require(acceptanceThreshold.isFinite() && acceptanceThreshold in 0.0..1.0 && identityMargin.isFinite() && identityMargin in 0.0..1.0) }
   private val model=SpeakerModels.normalize(modelKey)
-  private val originals=run{VoiceLearningStore.recoverRecurringProfiles(context);synchronized(WearerVoiceStore){allProfiles(context)}}
-  private val supplements=if(initialOnly)emptyMap() else VoiceLearningStore.templateSnapshot(context,model)
-  private val profiles=originals.filter{it.embeddings.containsKey(model)||(!initialOnly&&!supplements[it.id].isNullOrEmpty())}
+  private val supplements=captured.second
+  private val profiles=captured.first.filter{it.embeddings.containsKey(model)||(!initialOnly&&!supplements[it.id].isNullOrEmpty())}
   private val tracker=if(loadExtractor && profiles.isNotEmpty())LocalSpeakerTracker(context.assets,model) else null
+  private val templateId by lazy {
+   val digest=MessageDigest.getInstance("SHA-256")
+   DataOutputStream(DigestOutputStream(object:OutputStream(){override fun write(value:Int){}},digest)).use{out->
+    out.writeUTF("registered-speaker-matcher-v1");out.writeUTF(model);out.writeBoolean(initialOnly)
+    out.writeDouble(acceptanceThreshold);out.writeDouble(identityMargin);out.writeInt(profiles.size)
+    fun writeVector(vector:FloatArray?){
+     out.writeInt(vector?.size?:0)
+     vector?.forEach{out.writeFloat(it)}
+    }
+    for(profile in profiles){
+     out.writeUTF(profile.id);out.writeUTF(profile.displayName);writeVector(profile.embeddings[model])
+     val learned=supplements[profile.id].orEmpty()
+     out.writeInt(learned.size);learned.forEach(::writeVector)
+    }
+   }
+   "registered-speaker-matcher-v1:"+digest.digest().joinToString(""){(it.toInt() and 255).toString(16).padStart(2,'0')}
+  }
+  internal fun snapshotId():String=templateId
   val ready:Boolean get()=profiles.isNotEmpty()
   fun identify(samples:FloatArray,singleSpeaker:Boolean):JSONObject {
    if(profiles.isEmpty() || !singleSpeaker || samples.size<RATE*3/2)

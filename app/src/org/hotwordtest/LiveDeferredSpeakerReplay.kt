@@ -2,25 +2,72 @@ package org.hotwordtest
 
 import android.content.Context
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Replays PCM in a fresh task registry. Only patched display labels leave this code. */
 internal object LiveDeferredSpeakerReplay {
  data class Label(val key:String,val text:String)
- data class Result(val labels:Map<Int,Label>,val analyzed:Int)
+ data class Result(val labels:Map<Int,Label>,val analyzed:Int,
+                   val registeredStatus:String="unavailable",val bindingStatus:String="verified")
+
+ private const val BINDING_VERSION=1
+ private val recognizerFiles=listOf("encoder-1920ms.onnx","decoder-1920ms.onnx","joiner-1920ms.onnx","tokens.txt","bpe.vocab")
+
+ fun bind(context:Context,config:String,speaker:LiveSpeakerLabeler?,recognizerDir:File):String {
+  val json=JSONObject(config)
+  val binding=JSONObject().put("version",BINDING_VERSION)
+   .put("recognition_config_id",digest(config.byteInputStream()))
+   .put("replay_models",replayModels(context,json.getString("speaker_model")))
+   .put("registered_template_id",speaker?.recoveryTemplateId()?:JSONObject.NULL)
+   .put("primary_vad",digest(context.assets.open(VadModelFactory.asset(json.getString("vad_model")))))
+   .put("primary_asr",JSONObject().apply{for(name in recognizerFiles)put(name,digest(File(recognizerDir,name).inputStream()))})
+  return json.apply{remove("hotwords");put("recovery_binding",binding)}.toString()
+ }
+
+ private fun digest(input:InputStream):String {
+  val sha=MessageDigest.getInstance("SHA-256")
+  input.use{
+   val buffer=ByteArray(64*1024)
+   while(true){
+    if(Thread.currentThread().isInterrupted)throw InterruptedException("补分人已停止")
+    val count=it.read(buffer)
+    if(count<0)break
+    sha.update(buffer,0,count)
+   }
+  }
+  return sha.digest().joinToString(""){(it.toInt() and 255).toString(16).padStart(2,'0')}
+ }
+
+ private fun replayModels(context:Context,speakerKey:String):JSONObject=JSONObject().apply{
+  val names=setOf(SpeakerModels.asset(speakerKey),"models/pyannote-segmentation.onnx",VadModelFactory.asset(VadModelFactory.SILERO))
+  for(name in names)put(name,digest(context.assets.open(name)))
+ }
 
  fun replay(context:Context,dir:File,snapshot:LiveDeferredRecovery.Snapshot,
             canContinue:()->Boolean):Result {
   if(!canContinue())return Result(emptyMap(),0)
   val config=JSONObject(snapshot.config)
   val speakerKey=config.getString("speaker_model")
+  val binding=config.optJSONObject("recovery_binding")
+  if(binding?.optInt("version")!=BINDING_VERSION)return Result(emptyMap(),0,bindingStatus="unverified_legacy_configuration")
+  val savedModels=binding.optJSONObject("replay_models")
+  val loadedModels=replayModels(context,speakerKey)
+  if(savedModels==null||savedModels.length()!=loadedModels.length()||
+   loadedModels.keys().asSequence().any{savedModels.optString(it)!=loadedModels.getString(it)})
+   return Result(emptyMap(),0,bindingStatus="model_changed")
+  val registeredId=binding.opt("registered_template_id") as? String
+  val exactMatcher=WearerVoiceStore.Matcher.readOnly(context,speakerKey,registeredId)
+  val matcher=exactMatcher?:WearerVoiceStore.Matcher.withoutRegisteredPeople(context,speakerKey)
+  val registeredStatus=if(exactMatcher==null)"disabled_snapshot_unavailable" else "original_snapshot"
   val saved=config.getJSONObject("speaker_decision")
   val decision=SpeakerDecisionConfig(saved.getDouble("strong_match"),saved.getDouble("weak_match"),
    saved.getDouble("new_speaker_max_similarity"),saved.getDouble("ambiguity_margin"),saved.getDouble("anonymous_cluster_threshold"))
   val analyzed=mutableListOf<LiveDeferredRecovery.Segment>()
   val rows=JSONArray()
-  LiveSpeakerLabeler(context.assets,context,speakerKey,decision.clusterThreshold,decision).use{registry->
+  LiveSpeakerLabeler(context.assets,context,speakerKey,decision,matcher).use{registry->
    for(entry in snapshot.entries){
     if(!canContinue())break
     val segment=entry.segment
@@ -35,15 +82,18 @@ internal object LiveDeferredSpeakerReplay {
     analyzed.add(segment)
     rows.put(JSONObject().put("start_sample",start).put("end_sample",end).put("text",segment.text))
    }
-   if(!canContinue())return Result(emptyMap(),analyzed.size)
+   if(!canContinue())return Result(emptyMap(),analyzed.size,registeredStatus)
    val resolved=registry.resolve(rows,snapshot.source,final=true)
+   val stillExact=exactMatcher!=null&&WearerVoiceStore.Matcher.readOnly(context,speakerKey,registeredId)!=null
    val labels=buildMap<Int,Label>{
     for(i in analyzed.indices){
      val row=resolved.getJSONObject(i)
-     verifiedLabel(row,row.getLong("start_sample"),row.getLong("end_sample"))?.let{put(analyzed[i].index,it)}
+     verifiedLabel(row,row.getLong("start_sample"),row.getLong("end_sample"))?.let{
+      if(stillExact||!it.key.startsWith("profile:"))put(analyzed[i].index,it)
+     }
     }
    }
-   return Result(labels,analyzed.size)
+   return Result(labels,analyzed.size,if(exactMatcher!=null&&!stillExact)"disabled_snapshot_changed_during_replay" else registeredStatus)
   }
  }
 

@@ -2,6 +2,7 @@ package com.k2fsa.sherpa.onnx
 
 import android.content.res.AssetManager
 import android.util.Log
+import org.hotwordtest.AndroidFileProbeEvidence
 
 class SpeakerEmbeddingExtractor(
     assetManager: AssetManager? = null,
@@ -18,6 +19,7 @@ class SpeakerEmbeddingExtractor(
         require(ptr != 0L) {
             "Invalid SpeakerEmbeddingExtractorConfig: failed to create native SpeakerEmbeddingExtractor"
         }
+        AndroidFileProbeEvidence.model(assetManager, config.model)
     }
 
     protected fun finalize() {
@@ -35,7 +37,7 @@ class SpeakerEmbeddingExtractor(
     }
 
     fun isReady(stream: OnlineStream) = isReady(ptr, stream.ptr)
-    fun compute(stream: OnlineStream) = compute(ptr, stream.ptr)
+    fun compute(stream: OnlineStream) = compute(ptr, stream.ptr).also { AndroidFileProbeEvidence.count("embedding") }
     fun dim() = dim(ptr)
 
     private external fun newFromAsset(

@@ -28,6 +28,7 @@ internal class VoiceLearningRun @JvmOverloads constructor(private val context:Co
  private val autoStarted=mutableSetOf<String>()
  private val autoOutcomes=mutableListOf<JSONObject>()
  private val collectionRunId=UUID.randomUUID().toString()
+ internal val transactionId:String get()=collectionRunId
  private val autoGuard=AutoLearningRunGuard()
  private val collectionGuard=AutoLearningRunGuard()
  private val fileWait=BoundedCandidateWait()

@@ -6,6 +6,8 @@ param(
     [string]$OutputApk,
     [string]$Keystore = (Join-Path $PSScriptRoot 'signing\v4-asr.p12'),
     [string]$KeyAlias = 'v4-asr',
+    [string]$BuildRoot,
+    [switch]$InternalProbe,
     [switch]$Unsigned,
     [int]$MinApi = 26
 )
@@ -36,6 +38,9 @@ if ($buildSourceRoot -match '[^\x00-\x7F]') {
 $appDirectory = Join-Path $buildSourceRoot 'app'
 $manifest = Join-Path $appDirectory 'AndroidManifest.xml'
 if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "源文件尚未就绪：$manifest" }
+if ($InternalProbe -and (-not $OutputApk -or -not $BuildRoot)) {
+    throw '内测探针必须明确指定仓库外的-OutputApk和-BuildRoot。'
+}
 if (-not $OutputApk) {
     $manifestXml = [xml][IO.File]::ReadAllText($manifest)
     $version = $manifestXml.DocumentElement.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
@@ -116,13 +121,28 @@ foreach ($file in @($AndroidJar, $aapt2, $d8, $apksigner, $zipalign)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "构建组件缺失：$file" }
 }
 
-$buildDirectory = Join-Path $buildSourceRoot ('build\run-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+$repoPrefix = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+$OutputApk = [IO.Path]::GetFullPath($OutputApk)
+if ($OutputApk.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'APK应输出到仓库外。' }
+if ($InternalProbe -and ([IO.Path]::GetFullPath($BuildRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar).StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw '内测构建目录应放在仓库外。'
+}
+$buildParent = if ($BuildRoot) { [IO.Path]::GetFullPath($BuildRoot) } else { Join-Path $buildSourceRoot 'build' }
+$buildDirectory = Join-Path $buildParent ('run-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 $classesDirectory = Join-Path $buildDirectory 'classes'
 $dexDirectory = Join-Path $buildDirectory 'dex'
-$OutputApk = [IO.Path]::GetFullPath($OutputApk)
 New-Item -ItemType Directory -Path $classesDirectory, $dexDirectory,
     (Split-Path $OutputApk -Parent) -Force | Out-Null
 $script:BuildLog = Join-Path $buildDirectory 'build.log'
+if ($InternalProbe) {
+    $probeManifest = [xml][IO.File]::ReadAllText($manifest)
+    $namespace = 'http://schemas.android.com/apk/res/android'
+    $debuggable = $probeManifest.CreateAttribute('android', 'debuggable', $namespace)
+    $debuggable.Value = 'true'
+    [void]$probeManifest.DocumentElement.application.Attributes.SetNamedItem($debuggable)
+    $manifest = Join-Path $buildDirectory 'AndroidManifest.xml'
+    $probeManifest.Save($manifest)
+}
 
 function Invoke-BuildCommand {
     param([string]$Label, [string]$File, [string[]]$Arguments)

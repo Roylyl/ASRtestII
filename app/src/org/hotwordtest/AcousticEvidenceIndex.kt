@@ -9,8 +9,8 @@ internal class AcousticEvidenceIndex(initial: Iterable<Event> = emptyList()) {
  }
 
  /** An original span is supplied only when the raw source and coordinate mapping are verified. */
- data class Original(val recordingId: String, val family: Span) {
-  init { require(recordingId.isNotBlank()) }
+ data class Original(val recordingId: String, val family: Span, val span:Span=family) {
+  init { require(recordingId.isNotBlank()&&family.contains(span)) }
  }
 
  data class Track(val viewId: String, val window: Span, val localId: String) {
@@ -43,7 +43,14 @@ internal class AcousticEvidenceIndex(initial: Iterable<Event> = emptyList()) {
   }
  }
 
- data class Conflict(val left: Event, val right: Event)
+ data class Conflict(val left: Event, val right: Event) {
+  val actualSampleOverlap:Boolean get() {
+   if(left.viewId==right.viewId&&left.span.intersects(right.span))return true
+   val a=left.original?:return false
+   val b=right.original?:return false
+   return a.recordingId==b.recordingId&&a.span.intersects(b.span)
+  }
+ }
  data class Audit(val use: Map<String, Use>, val conflicts: List<Conflict>)
  private val records = linkedMapOf<String, Event>()
 

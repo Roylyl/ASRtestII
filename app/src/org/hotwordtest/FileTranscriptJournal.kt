@@ -10,7 +10,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 
-/** Recovers completed files from one import. No audio, model state or learning evidence is saved. */
+/** Recovers completed files from one import without retaining the original audio. */
 internal class FileTranscriptJournal private constructor(
  private val path:File,private val sourceName:String,private val session:UUID,
  private val batchKey:FileBatchResume.Key?,private val writer:UUID=session
@@ -25,6 +25,7 @@ internal class FileTranscriptJournal private constructor(
  private var committedLength=0L
  private var lastOrder=0
  private var lastEnd=0L
+ internal val taskId:String get()=session.toString()
 
  /** First successful record replaces the old checkpoint atomically. Later writes are append-only. */
  fun appendCompleted(fileOrder:Int,startSample:Long,sampleCount:Int,text:String,record:String?=null):Boolean=synchronized(lock) {

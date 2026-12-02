@@ -288,7 +288,8 @@ internal class SpeakerEvidenceGroups(private val dimension:Int,private val confi
  }
 
  /** Exports retained supports independently of the truncated display diagnostics. */
- fun acousticSupports(model: String): Pair<AcousticEvidenceIndex, List<AcousticConstraintGrouping.Anchor>> {
+ fun acousticSupports(model:String, originals:Map<String,FileSourceIdentity.OriginalCoordinates> = emptyMap()):
+  Pair<AcousticEvidenceIndex,List<AcousticConstraintGrouping.Anchor>> {
   require(model.isNotBlank())
   val index = AcousticEvidenceIndex()
   val anchors = mutableListOf<AcousticConstraintGrouping.Anchor>()
@@ -303,7 +304,8 @@ internal class SpeakerEvidenceGroups(private val dimension:Int,private val confi
    val stage = if (kind == AcousticEvidenceIndex.OwnerKind.IDENTITY) AcousticEvidenceIndex.Stage.CONFIRMED
                else AcousticEvidenceIndex.Stage.TENTATIVE
    val id = "${kind.name}:$groupId:${key(support)}"
-   index.record(AcousticEvidenceIndex.Event(id, owner, view, span, family, track, stage))
+   val original=originals[support.source]?.takeIf{it.source==support.source}?.map(span,family)
+   index.record(AcousticEvidenceIndex.Event(id,owner,view,span,family,track,stage,original))
    if (vector != null) anchors.add(AcousticConstraintGrouping.Anchor(id, model, vector.toList()))
   }
   for (group in groups) {
@@ -311,13 +313,14 @@ internal class SpeakerEvidenceGroups(private val dimension:Int,private val confi
    group.supports.forEach { record(group.id, AcousticEvidenceIndex.OwnerKind.IDENTITY, it, refs[it]) }
   }
   for (candidate in pending) {
-   candidate.supports.forEach { record(candidate.id, AcousticEvidenceIndex.OwnerKind.LONG_CANDIDATE, it, null) }
+   val refs=candidate.initial.associate{it.support to it.vector}
+   candidate.supports.forEach{record(candidate.id,AcousticEvidenceIndex.OwnerKind.LONG_CANDIDATE,it,refs[it])}
   }
   for (group in shortGroups) {
    group.members.forEach { record(group.id, AcousticEvidenceIndex.OwnerKind.IDENTITY, it.support, it.vector) }
   }
   for (candidate in shortPending) {
-   record(candidate.id, AcousticEvidenceIndex.OwnerKind.SHORT_CANDIDATE, candidate.support, null)
+   record(candidate.id,AcousticEvidenceIndex.OwnerKind.SHORT_CANDIDATE,candidate.support,candidate.vector)
   }
   return index to anchors.toList()
  }

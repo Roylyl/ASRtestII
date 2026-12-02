@@ -1,6 +1,7 @@
 package com.k2fsa.sherpa.onnx
 
 import android.content.res.AssetManager
+import org.hotwordtest.AndroidFileProbeEvidence
 
 data class OfflineSpeakerSegmentationPyannoteModelConfig(
     var model: String = "",
@@ -50,6 +51,8 @@ class OfflineSpeakerDiarization(
         require(ptr != 0L) {
             "Invalid OfflineSpeakerDiarizationConfig: failed to create native OfflineSpeakerDiarization"
         }
+        AndroidFileProbeEvidence.model(assetManager, config.segmentation.pyannote.model)
+        AndroidFileProbeEvidence.model(assetManager, config.embedding.model)
     }
 
     protected fun finalize() {
@@ -67,13 +70,13 @@ class OfflineSpeakerDiarization(
 
     fun sampleRate() = getSampleRate(ptr)
 
-    fun process(samples: FloatArray) = process(ptr, samples)
+    fun process(samples: FloatArray) = process(ptr, samples).also { AndroidFileProbeEvidence.count("activity") }
 
     fun processWithCallback(
         samples: FloatArray,
         callback: (numProcessedChunks: Int, numTotalChunks: Int, arg: Long) -> Int,
         arg: Long = 0,
-    ) = processWithCallback(ptr, samples, callback, arg)
+    ) = processWithCallback(ptr, samples, callback, arg).also { AndroidFileProbeEvidence.count("activity") }
 
     private external fun delete(ptr: Long)
 

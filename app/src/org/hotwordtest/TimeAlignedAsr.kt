@@ -177,6 +177,8 @@ object TimeAlignedAsr {
     modelingUnit=if(withHotwords)"bpe" else "",bpeVocab=if(withHotwords)File(modelDir,"bpe.vocab").path else ""),
    enableEndpoint=false,decodingMethod=if(withHotwords)"modified_beam_search" else "greedy_search",maxActivePaths=4,hotwordsScore=4f))
   val asrInitMs=(SystemClock.elapsedRealtimeNanos()-t0)/1000000.0
+  internal var decodePlan:DecodePlan?=null
+  internal var probeCachePreprocessing:String?=null
   private var diarizer:DiarizationTest.Session?=null
   private fun getDiarizer():DiarizationTest.Session {
    val existing=diarizer;if(existing!=null)return existing
@@ -188,8 +190,25 @@ object TimeAlignedAsr {
   private var unresolvedLearningCandidates:List<SpeechEvidence.PureCandidate> = emptyList()
   private fun registry():StableSpeakerAssignments? {
    if(context==null)return null
-   return assignments?:StableSpeakerAssignments(assets,context,speakerKey,decisionConfig,evidenceObserver).also{assignments=it}
+   return assignments?:StableSpeakerAssignments(assets,context,speakerKey,decisionConfig,evidenceObserver).also{registry->
+    probeCachePreprocessing?.let(registry::enableTaskEmbeddingReuse)
+    assignments=registry
+   }
   }
+  internal fun prepareSpeakerCheckpoint(frozen:WearerVoiceStore.Matcher?):String {
+   if(frozen!=null){
+    check(assignments==null){"说话人任务已经开始"}
+    assignments=StableSpeakerAssignments(assets,checkNotNull(context),speakerKey,decisionConfig,evidenceObserver,frozen)
+   }
+   return checkNotNull(registry()).recoveryTemplateId()
+  }
+  internal fun checkpointEvidence(source:String)=checkNotNull(registry()).checkpointEvidence(source)
+  internal fun noteOriginalCoordinates(mapping:FileSourceIdentity.OriginalCoordinates)=registry()?.noteOriginalCoordinates(mapping)
+  internal fun acousticOwnershipAudit()=registry()?.acousticOwnershipAudit()
+
+  /** Restore completed prefix acoustics. The saved transcript remains authoritative. */
+  internal fun rebuildCheckpointPrefix(samples:FloatArray,source:String,cancelled:()->Boolean) =
+   checkNotNull(registry()).rebuildCheckpointPrefix(samples,source,cancelled)
   val pureCandidatesLastRun:List<SpeechEvidence.PureCandidate> get()=learningCandidates.toList()
   fun takeLearningCandidates():List<SpeechEvidence.PureCandidate> =
    learningCandidates.also{learningCandidates=emptyList()}
@@ -236,7 +255,7 @@ object TimeAlignedAsr {
      if(cancelled())throw InterruptedException("已停止")
      recognizer.decode(stream)
     }
-     recognizer.getResult(stream)
+     recognizer.getResult(stream).also{decodePlan?.decoded(start,end,it)}
    }finally{stream.release()}
   }
 
@@ -263,9 +282,9 @@ object TimeAlignedAsr {
     val text=decodeResult(samples,turn.start,turn.end,cancelled).text
    val ids=JSONArray();turn.speakers.forEach{ids.put(it)}
    val coverage=JSONArray();if(turn.inVad)coverage.put("vad");if(turn.inDiarization)coverage.put("diarization")
-   return JSONObject().put("start_sample",turn.start).put("end_sample",turn.end)
+   return CanonicalText(turn.start,turn.end,text).json()
     .put("start_ms",turn.start*1000L/RATE).put("end_ms",turn.end*1000L/RATE)
-    .put("text",text).put("speaker_candidates",ids).put("speaker_id",JSONObject.NULL)
+    .put("speaker_candidates",ids).put("speaker_id",JSONObject.NULL)
     .put("association_status",if(turn.mergedSameIdentity&&turn.speakers.size>1)"sequential_tracks_same_identity" else when(turn.speakers.size){0->"no_speaker_match";1->"single_candidate_unverified";else->"multiple_candidates_ambiguous"})
     .put("recognition_status",if(text.isBlank())"empty" else "completed")
     .put("short_interval",turn.end-turn.start<RATE/5).put("coverage_sources",coverage)

@@ -7,10 +7,16 @@ import org.json.JSONObject
 import java.util.UUID
 
 /** Shared evidence/identity resolver for live and imported audio. */
-class LiveSpeakerLabeler(assets:AssetManager,context:Context,modelKey:String,
- groupingThreshold:Double=LocalSpeakerTracker.EXPERIMENTAL_THRESHOLD,
- decisionConfig:SpeakerDecisionConfig=SpeakerDecisionConfig()):AutoCloseable {
- private val assignments=StableSpeakerAssignments(assets,context,modelKey,decisionConfig)
+class LiveSpeakerLabeler private constructor(private val assignments:StableSpeakerAssignments):AutoCloseable {
+ @Suppress("UNUSED_PARAMETER")
+ constructor(assets:AssetManager,context:Context,modelKey:String,groupingThreshold:Double=LocalSpeakerTracker.EXPERIMENTAL_THRESHOLD,
+             decisionConfig:SpeakerDecisionConfig=SpeakerDecisionConfig()):this(StableSpeakerAssignments(assets,context,modelKey,decisionConfig))
+
+ internal constructor(assets:AssetManager,context:Context,modelKey:String,decisionConfig:SpeakerDecisionConfig,
+                      frozenMatcher:WearerVoiceStore.Matcher):this(StableSpeakerAssignments(assets,context,modelKey,
+  decisionConfig,null,frozenMatcher))
+
+ internal fun recoveryTemplateId():String=assignments.recoveryTemplateId()
  private val legacySource="live-labeler:"+UUID.randomUUID()
  private var legacyPosition=0L
  private val rowsBySource=linkedMapOf<String,JSONArray>()

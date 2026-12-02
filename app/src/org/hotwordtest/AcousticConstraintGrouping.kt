@@ -27,7 +27,8 @@ internal object AcousticConstraintGrouping {
   supports: AcousticEvidenceIndex,
   anchors: List<Anchor>,
   strongMatch: Double,
-  ambiguityMargin: Double
+  ambiguityMargin: Double,
+  limitToAnchorCoverage:Boolean=false
  ): Result {
   require(viewId.isNotBlank() && samples > 0)
   require(strongMatch in 0.0..1.0 && ambiguityMargin in 0.0..1.0)
@@ -129,6 +130,11 @@ internal object AcousticConstraintGrouping {
    boundaries.getOrPut(activity.span.start, ::mutableListOf).add(activity.track to 1)
    boundaries.getOrPut(activity.span.end, ::mutableListOf).add(activity.track to -1)
   }
+  val supportedSpans=references.mapValues{(_,items)->items.map{events.getValue(it.eventId).span}}
+  if(limitToAnchorCoverage)for(span in supportedSpans.values.flatten()){
+   boundaries.getOrPut(span.start,::mutableListOf)
+   boundaries.getOrPut(span.end,::mutableListOf)
+  }
   val active = linkedMapOf<Track, Int>()
   val timeline = mutableListOf<Slice>()
   var previous = 0L
@@ -137,13 +143,17 @@ internal object AcousticConstraintGrouping {
     val present = active.keys.toSet()
     val ids = present.mapNotNull { identities[it] }.toSet()
     val simultaneous = present.groupBy { it.window }.values.any { it.size > 1 }
+    val slice=Span(previous,time)
+    val locallySupported=!limitToAnchorCoverage||present.all{track->
+     supportedSpans[track].orEmpty().any{it.contains(slice)}
+    }
     val status = when {
      present.isEmpty() -> Status.NO_ACTIVITY
      simultaneous -> Status.OVERLAP
-     ids.size == 1 && present.all { it in identities } -> Status.SINGLE
+     ids.size == 1 && locallySupported && present.all { it in identities } -> Status.SINGLE
      else -> Status.UNRESOLVED
     }
-    timeline.add(Slice(Span(previous, time), status, ids, present))
+    timeline.add(Slice(slice,status,if(limitToAnchorCoverage&&status!=Status.SINGLE)emptySet() else ids,present))
    }
    for ((track, delta) in updates) {
     val next = (active[track] ?: 0) + delta

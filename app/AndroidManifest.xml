@@ -2,6 +2,9 @@
     package="org.hotwordtest" android:versionCode="2000009" android:versionName="2.1.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
@@ -16,6 +19,8 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <service android:name=".RecordingService" android:exported="false"
+            android:foregroundServiceType="microphone"/>
         <service android:name=".ReleaseCheckJob" android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="false"/>
         <receiver android:name=".UpdateDownloadReceiver" android:exported="true">

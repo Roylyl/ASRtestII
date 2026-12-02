@@ -65,6 +65,27 @@ internal object FileSourceIdentity {
  fun diagnosticId(source:String):String?=fingerprint(source)?.let{PCM_PREFIX+it}
  fun pcmViewId(source:String,preprocessingId:String):String?=diagnosticId(source)?.let{"$it:$preprocessingId"}
 
+ /** Mapping only from a completed file decode bound to this exact PCM view. */
+ data class OriginalCoordinates private constructor(val source:String,val recordingId:String,
+   val sourceRate:Int,val sourceFrames:Long,val pcmSamples:Int) {
+  fun map(span:AcousticEvidenceIndex.Span,family:AcousticEvidenceIndex.Span):AcousticEvidenceIndex.Original? {
+   if(!family.contains(span)||family.end>pcmSamples)return null
+   fun frame(sample:Long)=(sample*sourceRate/16000L).coerceAtMost(sourceFrames)
+   val start=frame(span.start);val end=frame(span.end)
+   if(start>=end)return null
+   return AcousticEvidenceIndex.Original(recordingId,
+    AcousticEvidenceIndex.Span(frame(family.start),frame(family.end)),AcousticEvidenceIndex.Span(start,end))
+  }
+
+  companion object {
+   fun verified(source:String,decoded:WavReader.Decoded):OriginalCoordinates? {
+    val raw=rawAudioId(source)?:return null
+    if(raw!=decoded.rawAudioId||decoded.samples.isEmpty())return null
+    return OriginalCoordinates(source,raw,decoded.inputRate,decoded.inputFrames,decoded.samples.size)
+   }
+  }
+ }
+
  private fun validRawAudioId(value:String):Boolean =
   value.length==RAW_ID_LENGTH&&value.startsWith(WavReader.RAW_AUDIO_ID_PREFIX)&&
    value.substring(WavReader.RAW_AUDIO_ID_PREFIX.length).all{it in HEX}

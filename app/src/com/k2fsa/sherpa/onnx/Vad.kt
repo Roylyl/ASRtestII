@@ -2,6 +2,7 @@
 package com.k2fsa.sherpa.onnx
 
 import android.content.res.AssetManager
+import org.hotwordtest.AndroidFileProbeEvidence
 
 data class SileroVadModelConfig(
     var model: String = "",
@@ -47,6 +48,8 @@ class Vad(
         require(ptr != 0L) {
             "Invalid VadConfig: failed to create native Vad"
         }
+        AndroidFileProbeEvidence.model(assetManager, config.sileroVadModelConfig.model)
+        AndroidFileProbeEvidence.model(assetManager, config.tenVadModelConfig.model)
     }
 
     protected fun finalize() {
@@ -61,7 +64,7 @@ class Vad(
     fun compute(samples: FloatArray): Float = compute(ptr, samples)
 
 
-    fun acceptWaveform(samples: FloatArray) = acceptWaveform(ptr, samples)
+    fun acceptWaveform(samples: FloatArray) = acceptWaveform(ptr, samples).also { AndroidFileProbeEvidence.count("vad_input_frames") }
 
     fun empty(): Boolean = empty(ptr)
     fun pop() = pop(ptr)

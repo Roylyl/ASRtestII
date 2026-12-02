@@ -135,6 +135,16 @@ fun main() {
         check(a.samples.size == ((rate + 7L) * 16000 / rate).toInt() && a.samples.size == b.samples.size)
         check(a.samples.indices.maxBy { abs(a.samples[it]) } == 8000)
         check(b.samples.indices.maxBy { abs(b.samples[it]) } == 8000)
+        val aSource=FileSourceIdentity.recording("file:a",a.samples,a.rawAudioId)
+        val bSource=FileSourceIdentity.recording("file:b",b.samples,b.rawAudioId)
+        val aCoordinates=checkNotNull(FileSourceIdentity.OriginalCoordinates.verified(aSource,a))
+        val bCoordinates=checkNotNull(FileSourceIdentity.OriginalCoordinates.verified(bSource,b))
+        val family=AcousticEvidenceIndex.Span(0,16000)
+        val left=checkNotNull(aCoordinates.map(AcousticEvidenceIndex.Span(5000,8000),family))
+        val right=checkNotNull(bCoordinates.map(AcousticEvidenceIndex.Span(8000,12000),family))
+        check(left.recordingId==right.recordingId&&left.span.end==rate.toLong()/2)
+        check(left.span.end==right.span.start&&!left.span.intersects(right.span))
+        check(aCoordinates.map(family,AcousticEvidenceIndex.Span(0,a.samples.size+1L))==null)
         if (rate == 16000) continue
         val pass = wav(rate, 1, rate) { i, _ -> tone(i, rate) }
         val stop = wav(rate, 1, rate) { i, _ -> tone(i, rate, 11000) }

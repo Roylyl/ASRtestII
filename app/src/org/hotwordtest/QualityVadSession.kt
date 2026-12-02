@@ -14,8 +14,12 @@ internal class QualityVadSession(private val assets:AssetManager):AutoCloseable 
   checkActive()
   val thread=Thread.currentThread()
   if(owner!=thread)releaseDetector()
+  val fresh=AndroidFileProbeEvidence.current()?.freshQualityVad==true
+  if(fresh)releaseDetector()
   val reused=detector
-  val vad=reused?:VadModelFactory.create(assets,VadModelFactory.SILERO).also{detector=it;owner=thread}
+  val vad=reused?:VadModelFactory.create(assets,VadModelFactory.SILERO).also{
+   detector=it;owner=thread;AndroidFileProbeEvidence.count("quality_vad_loads")
+  }
   try{
    if(reused!=null){
     vad.reset()
@@ -36,6 +40,8 @@ internal class QualityVadSession(private val assets:AssetManager):AutoCloseable 
    }
    vad.flush()
    drain()
+   AndroidFileProbeEvidence.count("quality_vad_checks")
+   if(fresh)releaseDetector()
    return count
   }catch(failure:Throwable){
    try{releaseDetector()}catch(cleanup:Throwable){failure.addSuppressed(cleanup)}
