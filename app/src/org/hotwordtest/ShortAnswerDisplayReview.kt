@@ -661,12 +661,12 @@ internal object ShortAnswerDisplayReview {
 
  internal fun confirmKnownIdentityActivity(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,
                                           start:Int,end:Int,active:()->Unit):Boolean =
-  0 in confirmKnownIdentityActivities(assets,config,samples,listOf(KnownActivityReview.Window(0,start,end)),false,active).verified
+  0 in confirmKnownIdentityActivities(assets,config,samples,listOf(KnownActivityReview.Window(0,start,end)),false,false,active).verified
 
  internal fun confirmKnownIdentityActivities(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,
-                                            windows:List<KnownActivityReview.Window>,reuse:Boolean,
+                                            windows:List<KnownActivityReview.Window>,reuse:Boolean,deduplicateContexts:Boolean,
                                             active:()->Unit):KnownActivityReview.Result =
-  KnownActivityReview.check(samples,windows,reuse,active){
+  KnownActivityReview.check(samples,windows,reuse,deduplicateContexts,active){
    val session=DiarizationTest.Session(assets,SpeakerModels.CAM,-1,similarityThreshold=config.clusterThreshold,rawActivity=true)
    object:KnownActivityReview.Session {
     override fun process(samples:FloatArray)=session.process(samples).getJSONArray("segments")

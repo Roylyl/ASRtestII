@@ -14,11 +14,12 @@ fun main(){
   KnownActivityReview.Window(2,320000,336000),
   KnownActivityReview.Window(3,880000,896000)
  )
- fun compare(reuse:Boolean):KnownActivityReview.Result {
+ fun compare(reuse:Boolean,deduplicate:Boolean,reverse:Boolean=false):KnownActivityReview.Result {
   var opened=0
   var closed=0
   val origins=mutableListOf<Int>()
-  val result=KnownActivityReview.check(samples,queries,reuse,{}){
+  val ordered=if(reverse)queries.reversed() else queries
+  val result=KnownActivityReview.check(samples,ordered,reuse,deduplicate,{}){
    opened++
    object:KnownActivityReview.Session {
     override fun process(samples:FloatArray):JSONArray {
@@ -31,23 +32,27 @@ fun main(){
     override fun close(){closed++}
    }
   }
-  check(opened==(if(reuse)1 else 4)&&opened==closed)
-  check(origins==(if(reuse)listOf(0,88000,480000) else listOf(0,0,88000,480000)))
+  check(opened==(if(reuse)1 else origins.size)&&opened==closed)
+  val forwardOrigins=if(deduplicate)listOf(0,88000,480000) else listOf(0,0,88000,480000)
+  check(origins==(if(reverse)forwardOrigins.reversed() else forwardOrigins))
   check(result.verified==setOf(0,1,3))
   check(result.contextSamples==480000L*origins.size)
   return result
  }
- val fresh=compare(false)
- val reused=compare(true)
+ val fresh=compare(false,false)
+ val reused=compare(true,false)
+ val deduplicated=compare(false,true)
+ val combined=compare(true,true)
  fun tracks(result:KnownActivityReview.Result)=result.contexts.flatMap{ctx->
   ctx.windows.map{it.index to (ctx.origin to ctx.segments.toString())}
  }.toMap()
- check(tracks(fresh)==tracks(reused))
- check(reused.diagnostics().getInt("exact_context_cache_hits")==1)
+ check(listOf(reused,deduplicated,combined,compare(true,true,reverse=true)).all{tracks(fresh)==tracks(it)})
+ check(reused.diagnostics().getInt("exact_context_cache_hits")==0)
+ check(combined.diagnostics().getInt("exact_context_cache_hits")==1)
 
  var opened=0
  var closed=0
- val rebuilt=KnownActivityReview.check(samples,queries,true,{}){
+ val rebuilt=KnownActivityReview.check(samples,queries,true,true,{}){
   val failing=opened++==0
   object:KnownActivityReview.Session {
    override fun process(samples:FloatArray):JSONArray {
@@ -61,10 +66,23 @@ fun main(){
  check(rebuilt.contexts.first().failure=="IllegalStateException")
  check(rebuilt.diagnostics().getInt("exact_context_cache_hits")==0)
 
+ var attempts=0
+ var initializationRecoveryClosed=0
+ val initializationRecovery=KnownActivityReview.check(samples,queries,true,false,{}){
+  check(attempts++>0){"failed initialization"}
+  object:KnownActivityReview.Session {
+   override fun process(samples:FloatArray)=JSONArray().put(segment(0.0,30.0,3))
+   override fun close(){initializationRecoveryClosed++}
+  }
+ }
+ check(initializationRecovery.verified==setOf(1,2,3)&&initializationRecoveryClosed==1)
+ check(initializationRecovery.initializations==2&&initializationRecovery.processes==3)
+ check(initializationRecovery.contexts.first().failure=="IllegalStateException")
+
  var interrupted=false
  var cancelledSessionClosed=false
  val cancelled=runCatching{
-  KnownActivityReview.check(samples,queries,true,{if(interrupted)throw InterruptedException()}){
+  KnownActivityReview.check(samples,queries,true,false,{if(interrupted)throw InterruptedException()}){
    object:KnownActivityReview.Session {
     override fun process(samples:FloatArray):JSONArray {
      interrupted=true

@@ -20,11 +20,11 @@ internal object KnownActivityReview {
  }
 
  data class ContextResult(val origin:Int,val samples:Int,val windows:List<Window>,val segments:JSONArray?,val failure:String?)
- data class Result(val verified:Set<Int>,val reused:Boolean,val contexts:List<ContextResult>,
+ data class Result(val verified:Set<Int>,val reused:Boolean,val deduplicated:Boolean,val contexts:List<ContextResult>,
                    val initializations:Int,val processes:Int,val contextSamples:Long,val closeFailures:Int,
                    val initializationNanos:Long,val copyNanos:Long,val processNanos:Long,val validationNanos:Long,
                    val elapsedNanos:Long) {
-  fun diagnostics()=JSONObject().put("reused_session",reused)
+  fun diagnostics()=JSONObject().put("reused_session",reused).put("deduplicated_exact_contexts",deduplicated)
    .put("session_initialization_attempts",initializations).put("native_context_calls",processes)
    .put("logical_context_checks",contexts.sumOf{it.windows.size})
    .put("exact_context_cache_hits",contexts.sumOf{if(it.segments==null)0 else it.windows.size-1})
@@ -48,11 +48,12 @@ internal object KnownActivityReview {
  }
 
  /** A failed context cannot confirm any of its queries. Other contexts may use a new native session. */
- fun check(samples:FloatArray,windows:List<Window>,reuse:Boolean,active:()->Unit,open:()->Session):Result {
+ fun check(samples:FloatArray,windows:List<Window>,reuse:Boolean,deduplicateContexts:Boolean,
+           active:()->Unit,open:()->Session):Result {
   require(windows.all{it.end<=samples.size}&&windows.map{it.index}.toSet().size==windows.size)
   val started=System.nanoTime()
   val size=minOf(samples.size,CONTEXT_SAMPLES)
-  val groups=if(reuse)windows.groupBy{centeredOrigin(it,samples.size)}.map{it.key to it.value}
+  val groups=if(deduplicateContexts)windows.groupBy{centeredOrigin(it,samples.size)}.map{it.key to it.value}
    else windows.map{centeredOrigin(it,samples.size) to listOf(it)}
   val verified=linkedSetOf<Int>()
   val contexts=mutableListOf<ContextResult>()
@@ -104,7 +105,7 @@ internal object KnownActivityReview {
     }finally{if(!reuse)release()}
    }
   }finally{release()}
-  return Result(verified,reuse,contexts,initializations,processes,contextSamples,closeFailures,
+  return Result(verified,reuse,deduplicateContexts,contexts,initializations,processes,contextSamples,closeFailures,
    initializationNanos,copyNanos,processNanos,validationNanos,System.nanoTime()-started)
  }
 

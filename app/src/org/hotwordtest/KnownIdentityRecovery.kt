@@ -23,8 +23,11 @@ internal object KnownIdentityRecovery {
  private data class Plan(val windows:List<PlannedWindow>,val naturalLength:Long?=null)
  private data class Ready(val query:Query,val speaker:String)
  data class Result(val rows:JSONArray,val diagnostics:JSONObject)
- enum class Mode { B0,P1,R1,R2;
+ enum class Mode { B0,P1,P1A,P1B,P1C,P1D,R1,R2;
   val reuseActivity get()=this!=B0
+  val deduplicateContexts get()=reuseActivity&&this!=P1A
+  val reuseWaveform get()=this!=B0&&this!=P1A&&this!=P1B
+  val earlyRelease get()=this==P1D
   val alternatives get()=this==R1||this==R2
   companion object { fun read(value:String?)=entries.firstOrNull{it.name==value}?:B0 }
  }
@@ -136,6 +139,8 @@ internal object KnownIdentityRecovery {
   var applied=0
   var output:JSONArray?=null
   var activityDiagnostics:JSONObject?=null
+  var releasedBeforeActivity=false
+  var releaseFailures=0
   fun result()=Result(output?:input,JSONObject().put("mode",mode.name)
    .put("recognition_only",true).put("learning_allowed",false)
    .put("unknown_rows",notes.size).put("acoustic_core_candidates",queries.size).put("applied_rows",applied)
@@ -145,6 +150,7 @@ internal object KnownIdentityRecovery {
    .put("per_model_budget",MODEL_BUDGET)
    .put("stage_ms",JSONObject(stages.mapValues{it.value/1e6})).put("total_ms",(System.nanoTime()-begin)/1e6)
    .put("activity_review",activityDiagnostics?:JSONObject.NULL)
+   .put("features_closed_before_activity",releasedBeforeActivity).put("feature_release_failures",releaseFailures)
    .put("confirmed_references",JSONObject(pool?.byIdentity?.mapValues{it.value.size}.orEmpty()))
    .put("tentative_references",JSONObject(pool?.tentativeByIdentity?.mapValues{it.value.size}.orEmpty()))
    .put("reference_inventory_exclusions",JSONObject(pool?.comparisonInventory?.mapValues{JSONObject(it.value.excluded)}.orEmpty()))
@@ -162,6 +168,15 @@ internal object KnownIdentityRecovery {
   val extractors=mutableMapOf<String,LocalSpeakerTracker>()
   val cached=mutableMapOf<Pair<String,Span>,FloatArray?>()
   val quality=mutableMapOf<Span,Boolean>()
+  fun releaseFeatures(){
+   val opened=extractors.values.toList()
+   extractors.clear()
+   for(tracker in opened){
+    try{tracker.close()}catch(_:Exception){releaseFailures++}
+   }
+   cached.clear()
+   quality.clear()
+  }
   fun embedding(model:String,range:Span,note:JSONObject):FloatArray? {
    active()
    val key=model to range
@@ -171,7 +186,7 @@ internal object KnownIdentityRecovery {
    }
    if((counters[model]?:0)>=MODEL_BUDGET){note.put("reason","model_budget");return null}
    fun usable()=timed("waveform_quality"){ShortAnswerDisplayReview.usableSpeechWindow(samples,range.start.toInt(),range.end.toInt())}
-   if(!(if(mode.reuseActivity)quality.getOrPut(range,::usable)else usable())){
+   if(!(if(mode.reuseWaveform)quality.getOrPut(range,::usable)else usable())){
     note.put("reason","audio_quality");return null
    }
    val extractor=extractors.getOrPut(model){timed(model+"_init"){LocalSpeakerTracker(assets,model)}}
@@ -181,7 +196,7 @@ internal object KnownIdentityRecovery {
   }
   val prepared=mutableMapOf<Int,KnownReferencePlan?>()
   fun referencePlan(query:Query,alternatives:Boolean,note:JSONObject):Plan? = timed("reference_plan"){
-   val planner=if(mode.reuseActivity)prepared.getOrPut(query.index){
+   val planner=if(mode.reuseWaveform)prepared.getOrPut(query.index){
     KnownReferencePlan.prepare(pool,query.core,query.family,query.track)
    }else KnownReferencePlan.prepare(pool,query.core,query.family,query.track)
    if(planner==null){note.put("reason","missing_provenance");return@timed null}
@@ -292,9 +307,14 @@ internal object KnownIdentityRecovery {
      verify(query,alternative)
     }
    }
+   if(mode.earlyRelease){
+    timed("feature_release"){releaseFeatures();prepared.clear()}
+    releasedBeforeActivity=releaseFailures==0
+    if(!releasedBeforeActivity)return result()
+   }
    val windows=ready.map{KnownActivityReview.Window(it.query.index,it.query.core.start.toInt(),it.query.core.end.toInt())}
    val checked=timed("context_activity"){
-    ShortAnswerDisplayReview.confirmKnownIdentityActivities(assets,config,samples,windows,mode.reuseActivity,::active)
+    ShortAnswerDisplayReview.confirmKnownIdentityActivities(assets,config,samples,windows,mode.reuseActivity,mode.deduplicateContexts,::active)
    }
    activityDiagnostics=checked.diagnostics()
    for((query,speaker) in ready){
@@ -308,7 +328,7 @@ internal object KnownIdentityRecovery {
       .put("recognition_only",true).put("learning_allowed",false).put("supported_range",query.core.json()))
     applied++;note.put("reason","applied")
    }
-  }finally{extractors.values.forEach{it.close()}}
+  }finally{timed("feature_release"){releaseFeatures()}}
   return result()
  }
 }
