@@ -5,6 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -16,7 +18,9 @@ internal class VoiceLearningRun @JvmOverloads constructor(private val context:Co
                  @Volatile var spanCandidateId:String?=null,@Volatile var spanReason:String?=null,
                  @Volatile var rejection:JSONObject?=null,@Volatile var reviewRescue:Boolean=false)
  private val turns=linkedMapOf<String,Turn>()
- private val executor=ThreadPoolExecutor(1,1,10,TimeUnit.SECONDS,ArrayBlockingQueue<Runnable>(11))
+ private val executor=ThreadPoolExecutor(1,1,10,TimeUnit.SECONDS,ArrayBlockingQueue<Runnable>(11),ThreadFactory{worker->
+  Executors.defaultThreadFactory().newThread{QualityVadSession.withThreadSession(context.assets){worker.run()}}
+ })
  private val savedCandidateIds=mutableSetOf<String>()
  private data class AutoEvidence(val profile:String,val source:String,val entry:JSONObject,val candidate:SpeechEvidence.PureCandidate,val saved:VoiceLearningStore.CandidateInfo)
  private val autoEligible=linkedMapOf<String,AutoEvidence>()
@@ -529,7 +533,12 @@ internal class VoiceLearningRun @JvmOverloads constructor(private val context:Co
  }
  fun finish(){
   executor.shutdown()
-  try{while(!executor.awaitTermination(250,TimeUnit.MILLISECONDS)){if(Thread.currentThread().isInterrupted){cancelled=true;autoGuard.cancel();collectionGuard.cancel();executor.shutdownNow();clearReservations();return}};runAutomatic();learnRecurringSpeakers()}
+  try{
+   while(!executor.awaitTermination(250,TimeUnit.MILLISECONDS)){
+    if(Thread.currentThread().isInterrupted){cancelled=true;autoGuard.cancel();collectionGuard.cancel();executor.shutdownNow();clearReservations();return}
+   }
+   QualityVadSession.withThreadSession(context.assets){runAutomatic();learnRecurringSpeakers()}
+  }
   catch(_:InterruptedException){cancelled=true;autoGuard.cancel();collectionGuard.cancel();executor.shutdownNow();clearReservations();Thread.currentThread().interrupt()}
   finally{analyzer?.close();analyzer=null}
  }

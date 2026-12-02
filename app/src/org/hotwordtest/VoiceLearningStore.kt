@@ -352,22 +352,20 @@ object VoiceLearningStore {
  fun quality(context:Context,candidate:SpeechEvidence.PureCandidate):Quality {
   return measurePureQuality(context,candidate.samples(),candidate.startSample,candidate.endSample,candidate.evidenceJson())
  }
+ internal fun quality(context:Context,candidate:SpeechEvidence.PureCandidate,session:QualityVadSession):Quality =
+  measurePureQuality(context,candidate.samples(),candidate.startSample,candidate.endSample,candidate.evidenceJson(),session)
  /** Private measurement of one already-bound pure interval; never changes PCM. */
- private fun measurePureQuality(context:Context,samples:FloatArray,start:Long,end:Long,evidence:JSONObject):Quality {
+ private fun measurePureQuality(context:Context,samples:FloatArray,start:Long,end:Long,evidence:JSONObject,
+                                session:QualityVadSession?=null):Quality {
   active()
   if(samples.size<RATE*3)return Quality(false,"有效录音至少需要3秒")
   val rms=sqrt(samples.sumOf{it.toDouble()*it}/samples.size)
   val clipped=samples.count{abs(it)>=0.995f}.toDouble()/samples.size
   if(rms<0.003)return Quality(false,"音量过低，未纳入学习",rms=rms,clipping=clipped)
   if(clipped>0.01)return Quality(false,"录音削波过多，请稍远离麦克风",rms=rms,clipping=clipped)
-  val vad=VadModelFactory.create(context.assets,VadModelFactory.SILERO)
-  var count=0
-  fun drain(){while(!vad.empty()){count+=vad.front().samples.size;vad.pop()}}
-  try{
-   val window=VadModelFactory.windowSize(VadModelFactory.SILERO);var pos=0
-   while(pos<samples.size){active();val n=minOf(window,samples.size-pos);val frame=FloatArray(window);samples.copyInto(frame,0,pos,pos+n);vad.acceptWaveform(frame);pos+=n;drain()}
-   vad.flush();drain()
-  }finally{vad.release()}
+  val assets=context.assets
+  val count=(session?:QualityVadSession.onThisThread(assets))?.speechSamples(samples,::active)
+   ?:QualityVadSession(assets).use{it.speechSamples(samples,::active)}
   val fraction=count.toDouble()/samples.size
   if(count<RATE*3||fraction<0.55)return Quality(false,"有效人声不足或静音过多",count,fraction,rms,clipped)
   // Use exactly the candidate interval for both playback and embedding; VAD is a gate,

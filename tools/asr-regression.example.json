@@ -1,0 +1,35 @@
+{
+  "arms": {
+    "baseline": {
+      "results": "runs/baseline/{case}",
+      "metadata": {
+        "source_revision": "替换为实际运行的提交",
+        "execution": "记录设备、运行时及完整任务配置"
+      },
+      "models": {
+        "vad": "models/silero-vad.onnx",
+        "encoder": "models/encoder-1920ms.onnx"
+      }
+    },
+    "candidate": {
+      "results": "runs/candidate/{case}",
+      "metadata": {
+        "source_revision": "替换为候选提交或工作树标识",
+        "execution": "记录设备、运行时及完整任务配置"
+      },
+      "models": {
+        "vad": "models/silero-vad.onnx",
+        "encoder": "models/encoder-1920ms.onnx"
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "example",
+      "samples": 160000,
+      "input": "fixtures/meeting.wav",
+      "reference_text": "fixtures/meeting.txt",
+      "reference_rttm": "fixtures/meeting.rttm"
+    }
+  ]
+}

@@ -19,6 +19,7 @@ class StableSpeakerAssignments(
  private data class Person(val key:String,val label:String,val profile:String?=null)
  private val tracker=LocalSpeakerTracker(assets,modelKey,decisionConfig=decisionConfig)
  private val analyzer=SpeechEvidence.Analyzer(context)
+ private val qualityVad=QualityVadSession(context.assets)
  private val matcher=WearerVoiceStore.Matcher(context,modelKey,loadExtractor=false)
  private val windows=linkedMapOf<String,Window>()
  private val shortWindows=linkedMapOf<String,ShortObservation>()
@@ -93,7 +94,7 @@ class StableSpeakerAssignments(
     for(candidate in available){
      val key=source+"@"+candidate.startSample+":"+candidate.endSample
      if(key in observedCandidates || key in completedCandidates)continue
-     val quality=VoiceLearningStore.quality(context,candidate)
+     val quality=VoiceLearningStore.quality(context,candidate,qualityVad)
      if(!quality.accepted)continue
      val audio=candidate.samples()
      // Sliding identity windows are never independent anonymous-creation supports.
@@ -237,7 +238,7 @@ class StableSpeakerAssignments(
        eligible.addAll(failedProbeRanges.map{UnknownCandidateWindows.Probe(it.first,it.second,false)})
        for((a,b) in UnknownCandidateWindows.ranges(eligible,48000)){
         val safe=candidate.clip(candidate.startSample+a,candidate.startSample+b)?:continue
-        if(learning.size<24&&VoiceLearningStore.quality(context,safe).accepted)learning.add(safe)
+        if(learning.size<24&&VoiceLearningStore.quality(context,safe,qualityVad).accepted)learning.add(safe)
        }
       }
       i=j
@@ -560,6 +561,6 @@ class StableSpeakerAssignments(
   if(closed)return;closed=true
   unresolvedLearningSource=null;unresolvedLearning=emptyList()
   shortWindows.clear();displayWindows=null
-  try{matcher.close()}finally{try{tracker.close()}finally{analyzer.close()}}
+  try{qualityVad.close()}finally{try{matcher.close()}finally{try{tracker.close()}finally{analyzer.close()}}}
  }
 }
