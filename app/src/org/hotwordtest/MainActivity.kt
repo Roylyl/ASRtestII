@@ -1388,6 +1388,9 @@ class MainActivity:Activity(){
     batchStageMs.put("input_prepare",elapsedMs(started))
     val modelStarted=System.nanoTime()
     val model=ensureModels();if(!startRequested)throw InterruptedException("已停止")
+    val continuousModel=if(!probe&&useVad)try{
+     ContinuousFileText.ModelBinding.capture(model,hot)
+    }catch(e:Exception){android.util.Log.w("HotwordTest","无法冻结连续正文模型",e);null}else null
     setStatus("加载模型，准备识别${files.size}条音频…")
     val reviewBudget=if(anyExtraReview)OptionalInferenceBudget(applicationContext) else null
     var reviewReferences:ShortAnswerDisplayReview.ReferenceCache?=null
@@ -1482,7 +1485,7 @@ class MainActivity:Activity(){
      val fileSegments=org.json.JSONArray()
      val completedLines=mutableListOf<String>()
      var sampleCount:Int?=null
-     var continuousActivity:org.json.JSONObject?=null
+     var continuousVadSegments:org.json.JSONArray?=null
      var stream:OnlineStream?=null
      var cancelled:InterruptedException?=null
      reviewReferences=null
@@ -1609,13 +1612,14 @@ class MainActivity:Activity(){
          }
          preview()
         })
-       val data=outcome.json().put("segments",fileSegments).put("mode","vad_segments")
+       val data=outcome.json()
+       if(!probe)continuousVadSegments=data.getJSONArray("segments")
+       data.put("segments",fileSegments).put("mode","vad_segments")
         .put("decoding",if(hot.isEmpty())"greedy_search" else "modified_beam_search")
        if(useSpeaker){
         learningRun?.collectPrioritized(fileSegments,pure,unresolved,sourceIdentity,label,offset)
         learningRun?.collectFileSpanning(fileSegments,pure,unresolved,sourceIdentity,label,offset)
         basicVoice?.activityEvidence(sourceIdentity)?.let{activity->
-         continuousActivity=activity
          data.put("raw_speech_activity",activity)
          if(config.reviewEnabled&&fileSegments.length()>0){
           val reviewStarted=System.nanoTime()
@@ -1677,12 +1681,18 @@ class MainActivity:Activity(){
      if(!probe&&count!=null&&record.optString("status")=="completed"){
       if(useVad){
        try{
-        val activity=continuousActivity
-        val evidence=if(activity==null)record else org.json.JSONObject()
-         .put("segments",record.getJSONArray("segments")).put("raw_speech_activity",activity)
+        val evidence=continuousVadSegments?.let{segments->org.json.JSONObject().put("asr_segments",segments)
+         .put("raw_speech_activity",record.optJSONObject("raw_speech_activity"))}?:record
         val decoded=record.optString("continuous_text_original").takeIf{record.has("continuous_text_original")}
-        val regions=if(decoded==null)TimeAlignedAsr.continuousRegions(evidence,count) else emptyList()
-        continuousInputs.add(ContinuousFileText.Input(file,count,regions,preprocessing,decoded))
+        val storedRegions=record.optJSONArray("continuous_asr_regions")
+        val regions=when{
+         decoded!=null -> emptyList()
+         storedRegions!=null -> ContinuousFileText.restoreRegions(storedRegions)
+         else -> TimeAlignedAsr.continuousRegions(evidence,count)
+        }
+        continuousInputs.add(ContinuousFileText.Input(file,count,regions,preprocessing,decoded,
+         record.getString("raw_audio_id"),record.getString("pcm_view_id")))
+        if(decoded==null&&storedRegions==null)record.put("continuous_asr_regions",ContinuousFileText.freezeRegions(regions))
        }catch(e:Exception){android.util.Log.e("HotwordTest","准备连续正文区间失败",e)}
       }else originalWholeText.add(record.getString("text"))
      }
@@ -1731,9 +1741,9 @@ class MainActivity:Activity(){
      reviewRows=(0 until results.length()).flatMap{i->val record=results.getJSONObject(i);TranscriptReview.fromResult(record,record.optString("file"))}
     }
     if(!probe&&startRequested&&successful>0){
-     if(useVad&&continuousInputs.size==successful){
+     if(useVad&&continuousInputs.size==successful&&continuousModel!=null){
       val retained=continuousInputs.filter{it.decoded==null&&it.regions.isNotEmpty()}.map{it.wave}.toSet()
-      continuousResult=ContinuousFileText(tmp,model,hot,continuousInputs.toList())
+      continuousResult=ContinuousFileText(tmp,model,hot,continuousInputs,modelBinding=continuousModel)
       tmp.listFiles()?.filter{it !in retained}?.forEach{it.delete()}
      }else if(!useVad){
       continuousResult=ContinuousFileText(null,model,hot,emptyList(),ContinuousFileText.originalText(originalWholeText))
