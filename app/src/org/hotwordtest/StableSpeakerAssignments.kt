@@ -60,6 +60,17 @@ class StableSpeakerAssignments internal constructor(
    .put("family_only_cross_owner_conflicts",audit.conflicts.size-actual)
  }
 
+ /** Bind the existing groups to this file's original source without consuming any evidence. */
+ @Synchronized internal fun knownIdentityReferences(source:String):KnownIdentityReferences? {
+  check(!closed)
+  val coordinates=originalCoordinates[source]?:return null
+  val (index,_)=tracker.acousticSupports(originalCoordinates)
+  val activity=JSONObject().put("source",source).apply{
+   for(key in listOf("activities","predicted_overlap","protected_intervals"))put(key,JSONArray(intervals(source,key)))
+  }
+  return KnownIdentityReferences.from(index,coordinates,activity,matcher.ready)
+ }
+
  /** Desktop verification only until the native task has a device baseline. */
  @Synchronized internal fun enableTaskEmbeddingReuse(preprocessingId:String) {
   check(!closed&&taskEmbeddingCache==null&&observedCandidates.isEmpty())

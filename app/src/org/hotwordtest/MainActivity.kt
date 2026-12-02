@@ -1189,13 +1189,15 @@ class MainActivity:Activity(){
      val savedSeconds=snapshot.durableSamples/16000
      val detail=when{
       stop.get()->"已停止补分人，保留原结果"
-      saved->"已补分人${revision.changed}段"
+      saved&&revision.changed>0->"已补分人${revision.changed}段"
+      saved->"已保存恢复的正文，暂无可确认的新归属"
       revision.changed>0->"结果已变动，保留原结果"
       replay.bindingStatus!="verified"->"原任务模型无法核实，保留原结果"
       else->"没有可确认的新归属，保留原结果"
      }
      val templateNote=if(replay.registeredStatus.startsWith("disabled_snapshot"))" · 原注册声纹快照不可用" else ""
-     message="$detail · 可用原音${savedSeconds}秒$templateNote"
+     val modelNote=if(saved&&replay.bindingStatus!="verified")" · 原任务模型无法核实" else ""
+     message="$detail · 可用原音${savedSeconds}秒$templateNote$modelNote"
     }
    }catch(e:Exception){
     android.util.Log.e("HotwordTest","补分人失败，保留原结果",e)
@@ -1336,6 +1338,7 @@ class MainActivity:Activity(){
   val probeManifest=if(probe)debugBatchManifest()else null
   val freshQuality=probeManifest!=null&&intent.getBooleanExtra("probeFreshQualityVad",false)
   val reuseEmbeddings=probeManifest!=null&&intent.getBooleanExtra("probeEmbeddingCache",false)
+  val recoverKnown=probeManifest!=null&&intent.getBooleanExtra("probeKnownIdentityRecovery",false)
   val requestedRunId=if(probeManifest!=null)intent.getStringExtra("probeRunId")?.takeIf{it.matches(Regex("[A-Za-z0-9_-]{1,80}"))}else null
   val runId=requestedRunId?:java.util.UUID.randomUUID().toString()
   val started=System.nanoTime()
@@ -1564,6 +1567,19 @@ class MainActivity:Activity(){
          data.put("speaker_turn_transcripts",reviewTurns(activity,turns))
         }
        }
+       if(recoverKnown&&config.reviewEnabled&&!data.has("continuous_text_original")&&data.has("raw_speech_activity")){
+        val reviewStarted=System.nanoTime()
+        try{
+         val verified=FileAnonymousCoverageReview.recoverKnown(assets,decisionConfig,samples,data,
+          aligned!!.knownIdentityReferences(sourceIdentity)){!startRequested}
+         data.put("speaker_turn_transcripts",verified.rows).put("known_identity_recovery",verified.diagnostics)
+         trace.applied("review_known_identities")
+        }catch(e:InterruptedException){throw e}catch(e:Exception){
+         trace.fallback.put("review_known_identities",e.javaClass.simpleName)
+         android.util.Log.w("HotwordTest","已有身份复核失败，保留原署名",e)
+        }
+        trace.stageMs.put("review_known_identities",elapsedMs(reviewStarted))
+       }else if(recoverKnown)trace.skipped.put("review_known_identities","requires_legacy_file_speaker_turns")
        if(listOf("review_long_activity","review_shifted_seconds","review_window_seams","review_global_groups")
         .any{trace.skipped.optString(it)=="deferred_thermal"})data.put("optional_speaker_review","deferred_thermal")
        data
@@ -1759,6 +1775,7 @@ class MainActivity:Activity(){
        val executed=payload.getJSONObject("run_config")
        executed.put("quality_vad_mode",if(freshQuality)"fresh" else "reused")
        executed.put("task_embedding_cache",reuseEmbeddings&&useSpeaker)
+       executed.put("review_known_identities",recoverKnown)
        payload.put("android_probe_evidence",probeAudit.buildEvidence(applicationContext,probeManifest,payload))
       }
       val target=if(requestedRunId==null)"batch-result.json" else "batch-result-$requestedRunId.json"

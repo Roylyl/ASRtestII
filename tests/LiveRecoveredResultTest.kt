@@ -56,6 +56,7 @@ object LiveRecoveredResultTest {
   val base=LiveRecoveredResult.readOrBuild(result,snapshot,journal)
   val baseRows=base.payload.getJSONArray("speaker_turn_transcripts")
   check(baseRows.length()==7&&baseRows.getJSONObject(0).getString("stable_speaker_id")==known.key)
+  checkZeroLabelRecovery(root,snapshot,journal,base)
   val replay=LiveDeferredSpeakerReplay.Result(mapOf(0 to fresh,1 to fresh,2 to fresh,3 to registered,4 to
    LiveDeferredSpeakerReplay.Label("anonymous:S2","说话人2"),5 to fresh),6,"disabled_snapshot_unavailable")
   val revision=LiveRecoveredResult.merge(base,snapshot,replay)
@@ -74,6 +75,35 @@ object LiveRecoveredResultTest {
   check(reopened.payload.getJSONArray("speaker_turn_transcripts").similar(revised))
   check(LiveRecoveredResult.merge(reopened,snapshot,replay).changed==0)
   check(LiveDeferredRecovery.discard(cache)&&result.isFile)
+ }
+
+ private fun checkZeroLabelRecovery(root:File,snapshot:LiveDeferredRecovery.Snapshot,
+                                    journal:LiveTranscriptJournal.Recovery,base:LiveRecoveredResult.Base){
+  val result=checkNotNull(LiveRecoveredResult.resultFile(File(root,"zero-labels"),SOURCE))
+  val noLabels=LiveDeferredSpeakerReplay.Result(emptyMap(),snapshot.entries.size)
+  val revision=LiveRecoveredResult.merge(base,snapshot,noLabels)
+  check(revision.changed==0)
+  var checks=0
+  check(!LiveRecoveredResult.publish(result,base,revision){++checks<3}&&!result.exists())
+  checks=0
+  val prior="existing-authority"
+  check(!LiveRecoveredResult.publish(result,base,revision){
+   if(++checks==3)result.writeText(prior)
+   true
+  }&&result.readText()==prior)
+  check(result.delete())
+  check(LiveRecoveredResult.publish(result,base,revision){true})
+  val savedText=result.readText()
+  val saved=LiveRecoveredResult.readOrBuild(result,snapshot,journal)
+  check(saved.payload.getJSONArray("segments").similar(base.payload.getJSONArray("segments")))
+  check(saved.payload.getJSONArray("speaker_turn_transcripts").similar(base.payload.getJSONArray("speaker_turn_transcripts")))
+  check(saved.payload.getString("original_vad_transcript_text")==base.payload.getString("original_vad_transcript_text"))
+  check(!LiveRecoveredResult.publish(result,saved,LiveRecoveredResult.merge(saved,snapshot,noLabels)){true})
+  check(result.readText()==savedText)
+  val empty=snapshot.copy(entries=emptyList(),attributions=emptyMap())
+  val silent=File(root,"no-text.json")
+  val silentBase=LiveRecoveredResult.readOrBuild(silent,empty,null)
+  check(!LiveRecoveredResult.publish(silent,silentBase,LiveRecoveredResult.merge(silentBase,empty,noLabels)){true}&&!silent.exists())
  }
 
  private fun anchored(segment:LiveDeferredRecovery.Segment,label:LiveDeferredSpeakerReplay.Label):JSONObject =

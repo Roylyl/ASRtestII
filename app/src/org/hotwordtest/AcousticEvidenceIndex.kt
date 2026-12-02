@@ -1,5 +1,8 @@
 package org.hotwordtest
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 /** Untruncated task-scoped support claims. A claim is evidence, not a speaker verdict. */
 internal class AcousticEvidenceIndex(initial: Iterable<Event> = emptyList()) {
  data class Span(val start: Long, val end: Long) {
@@ -126,5 +129,98 @@ internal class AcousticEvidenceIndex(initial: Iterable<Event> = emptyList()) {
    }
   }
   return Audit(use, conflicts)
+ }
+}
+
+/** Geometry only. Re-extracting a reference can never reserve or consume a support. */
+internal class KnownIdentityReferences private constructor(
+ val viewId:String,
+ val coordinates:FileSourceIdentity.OriginalCoordinates,
+ val byIdentity:Map<String,List<AcousticEvidenceIndex.Event>>,
+ val tentativeByIdentity:Map<String,List<AcousticEvidenceIndex.Event>>,
+ val registeredCompetition:Boolean
+) {
+ companion object {
+  private data class Activity(val span:AcousticEvidenceIndex.Span,val track:AcousticEvidenceIndex.Track)
+
+  /** Use the full raw activity and evidence snapshots. The diagnostic probe arrays are truncated. */
+  fun from(index:AcousticEvidenceIndex,coordinates:FileSourceIdentity.OriginalCoordinates,
+           activity:JSONObject,registeredCompetition:Boolean=false):KnownIdentityReferences? {
+   val view=FileSourceIdentity.diagnosticId(coordinates.source)?:return null
+   if(activity.optString("source")!=coordinates.source)return null
+   val rows=activity.optJSONArray("activities")?:return null
+   val overlaps=activity.optJSONArray("predicted_overlap")?:return null
+   val protection=activity.optJSONArray("protected_intervals")?:return null
+   fun span(row:JSONObject,start:String="start_sample",end:String="end_sample"):AcousticEvidenceIndex.Span? {
+    val a=row.optLong(start,-1);val b=row.optLong(end,-1)
+    return if(a<0||b<=a||b>coordinates.pcmSamples)null else AcousticEvidenceIndex.Span(a,b)
+   }
+   fun spans(input:JSONArray):List<AcousticEvidenceIndex.Span>? {
+    return List(input.length()){i->span(input.optJSONObject(i)?:return null)?:return null}
+   }
+   val forbidden=(spans(overlaps)?:return null)+(spans(protection)?:return null)
+   val activityRows=List(rows.length()){i->
+    val row=rows.optJSONObject(i)?:return null
+    val area=span(row)?:return null
+    val window=span(row,"analysis_window_start","analysis_window_end")?:return null
+    val local=row.optString("local_track")
+    if(local.isBlank()||!window.contains(area))return null
+    Activity(area,AcousticEvidenceIndex.Track(view,window,local))
+   }
+   val families=activityRows.groupBy{it.track}.mapValues{(track,rows)->
+    val blocked=(forbidden+activityRows.filter{it.track!=track}.map{it.span})
+     .filter{it.intersects(track.window)}.sortedBy{it.start}
+    val clean=mutableListOf<AcousticEvidenceIndex.Span>()
+    for(row in rows){
+     var start=row.span.start
+     for(wall in blocked){
+      if(wall.start>=row.span.end)break
+      if(wall.end<=start)continue
+      if(start<wall.start)clean.add(AcousticEvidenceIndex.Span(start,wall.start))
+      start=maxOf(start,wall.end)
+     }
+     if(start<row.span.end)clean.add(AcousticEvidenceIndex.Span(start,row.span.end))
+    }
+    // A run may bridge the analyzer's existing same-track silence gap, never a blocked gap.
+    val runs=mutableListOf<AcousticEvidenceIndex.Span>()
+    for(part in clean.sortedBy{it.start}){
+     val previous=runs.lastOrNull()
+     if(previous!=null&&part.start-previous.end<=SpeechEvidence.RATE&&
+        blocked.none{it.start<part.start&&previous.end<it.end}){
+      runs[runs.lastIndex]=AcousticEvidenceIndex.Span(previous.start,maxOf(previous.end,part.end))
+     }else runs.add(part)
+    }
+    runs
+   }
+   fun recoveryEvent(event:AcousticEvidenceIndex.Event):AcousticEvidenceIndex.Event? {
+    val track=event.track?:return null
+    val original=event.original?:return null
+    if(event.viewId!=view||coordinates.map(event.span,event.family)!=original)return null
+    val run=families[track]?.firstOrNull{it.contains(event.span)}?:return null
+    // Long supports originally stored only their own window. Merge the actual activity run
+    // into the comparison family so neighbouring crops of one turn cannot cast separate votes.
+    val family=AcousticEvidenceIndex.Span(minOf(event.family.start,run.start),maxOf(event.family.end,run.end))
+    return event.copy(family=family,original=coordinates.map(event.span,family)?:return null)
+   }
+   val events=index.snapshot()
+   val usable=events.mapNotNull(::recoveryEvent).associateBy{it.id}
+   val use=AcousticEvidenceIndex(events.map{usable[it.id]?:it}).audit().use
+   val order=compareBy<AcousticEvidenceIndex.Event>({it.span.start},{it.span.end},{it.id})
+   val confirmed=linkedMapOf<String,MutableList<AcousticEvidenceIndex.Event>>()
+   val tentative=linkedMapOf<String,MutableList<AcousticEvidenceIndex.Event>>()
+   for(event in events)when(event.stage){
+    AcousticEvidenceIndex.Stage.CONFIRMED->{
+     val refs=confirmed.getOrPut("anonymous:"+event.owner.id,::mutableListOf)
+     if(use[event.id]==AcousticEvidenceIndex.Use.INDEPENDENT)usable[event.id]?.let(refs::add)
+    }
+    AcousticEvidenceIndex.Stage.TENTATIVE->{
+     val refs=tentative.getOrPut(event.owner.kind.name+":"+event.owner.id,::mutableListOf)
+     if(use[event.id]==AcousticEvidenceIndex.Use.RESERVED)usable[event.id]?.let(refs::add)
+    }
+    AcousticEvidenceIndex.Stage.COMPARE_ONLY->Unit
+   }
+   return KnownIdentityReferences(view,coordinates,confirmed.mapValues{it.value.sortedWith(order)},
+    tentative.mapValues{it.value.sortedWith(order)},registeredCompetition)
+  }
  }
 }

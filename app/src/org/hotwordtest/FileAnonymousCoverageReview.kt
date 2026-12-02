@@ -1,10 +1,16 @@
 package org.hotwordtest
 
+import android.content.res.AssetManager
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** A second opinion for unresolved file subtitles using the first pass's independent voice windows. */
 internal object FileAnonymousCoverageReview {
+ fun recoverKnown(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,file:JSONObject,
+                  references:KnownIdentityReferences?,cancelled:()->Boolean):KnownIdentityRecovery.Result =
+  KnownIdentityRecovery.apply(assets,config,samples,file.getJSONObject("raw_speech_activity"),
+   file.optJSONArray("asr_segments"),file.getJSONArray("speaker_turn_transcripts"),references,cancelled)
+
  private const val NEW_GROUP_MAX = 0.33
  private const val WINDOW_SAMPLES = 48_000
  private data class Span(val start:Int, val end:Int) {

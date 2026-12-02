@@ -135,7 +135,9 @@ internal object LiveRecoveredResult {
  }
 
  @Synchronized fun publish(path:File,base:Base,revision:Revision,canContinue:()->Boolean):Boolean {
-  if(revision.changed==0||!canContinue())return false
+  // A verified checkpoint can be the only copy of the original completed text.
+  if(revision.changed==0&&(base.savedText!=null||base.payload.optString("original_vad_transcript_text").isBlank()))return false
+  if(!canContinue()||path.exists()&&!path.isFile)return false
   if(path.takeIf{it.isFile}?.readText(Charsets.UTF_8)!=base.savedText||!canContinue())return false
   val folder=checkNotNull(path.parentFile)
   check(folder.isDirectory||folder.mkdirs()){"无法创建录音结果目录"}
@@ -144,7 +146,7 @@ internal object LiveRecoveredResult {
   val tmp=File.createTempFile("live-revision-",".tmp",folder)
   try{
    tmp.outputStream().use{out->out.write(bytes);out.fd.sync()}
-   if(!canContinue())return false
+   if(!canContinue()||base.savedText==null&&path.exists())return false
    Files.move(tmp.toPath(),path.toPath(),ATOMIC_MOVE,REPLACE_EXISTING)
    runCatching{File(path.parentFile,path.nameWithoutExtension+".txt").writeText(revision.payload.getString("transcript_text"))}
    return true

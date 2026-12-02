@@ -28,14 +28,16 @@ internal object RecordingTaskPersistence {
      val writer=file.writer(Charsets.UTF_8)
      writer.write(resultText);writer.flush();file.fd.sync()
     }
-    java.nio.file.Files.move(temporary.toPath(),result.toPath(),
-     java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    synchronized(LiveRecoveredResult){
+     java.nio.file.Files.move(temporary.toPath(),result.toPath(),
+      java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
    }finally{temporary.delete()}
    try{File(runs,"$name.txt").writeText(shown)}catch(e:Exception){
     android.util.Log.w("HotwordTest","文本导出失败，请从已保存的录音结果重新导出",e)
    }
   }else{
-   result.writeText(resultText)
+   synchronized(LiveRecoveredResult){result.writeText(resultText)}
    File(runs,"$name.txt").writeText(shown)
   }
  }

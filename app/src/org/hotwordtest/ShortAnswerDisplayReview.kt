@@ -30,7 +30,7 @@ internal object ShortAnswerDisplayReview {
  private const val SEAM_ANCHOR_CONTEXT=RATE/2
  private const val MAX_CLIPPING_FRACTION=0.01
  private const val CLIPPED_SAMPLE_LEVEL=0.995f
- private const val SHORT_VERIFICATION_MINIMUM=0.60
+ internal const val SHORT_VERIFICATION_MINIMUM=0.60
  private val lengths=listOf(8000,16000,24000,32000)
 
  private data class Range(val start:Int,val end:Int) {
@@ -658,6 +658,13 @@ internal object ShortAnswerDisplayReview {
   catch(e:Exception){active()}
   return verified
  }
+
+ internal fun confirmKnownIdentityActivity(assets:AssetManager,config:SpeakerDecisionConfig,samples:FloatArray,
+                                          start:Int,end:Int,active:()->Unit):Boolean =
+  0 in consistentActivity(assets,config,samples,listOf(Query(0,Range(start,end),emptyMap())),active)
+
+ internal fun usableSpeechWindow(samples:FloatArray,start:Int,end:Int):Boolean =
+  hasUsableQueryAudio(samples,Range(start,end))
 
  /** Native segments are ordered by start time. Scan past full coverage to detect a second overlapping track. */
  private fun singleTrackThroughout(segments:JSONArray,start:Int,end:Int):Boolean {

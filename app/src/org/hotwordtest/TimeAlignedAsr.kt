@@ -205,6 +205,7 @@ object TimeAlignedAsr {
   internal fun checkpointEvidence(source:String)=checkNotNull(registry()).checkpointEvidence(source)
   internal fun noteOriginalCoordinates(mapping:FileSourceIdentity.OriginalCoordinates)=registry()?.noteOriginalCoordinates(mapping)
   internal fun acousticOwnershipAudit()=registry()?.acousticOwnershipAudit()
+  internal fun knownIdentityReferences(source:String)=assignments?.knownIdentityReferences(source)
 
   /** Restore completed prefix acoustics. The saved transcript remains authoritative. */
   internal fun rebuildCheckpointPrefix(samples:FloatArray,source:String,cancelled:()->Boolean) =
